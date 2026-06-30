@@ -284,6 +284,33 @@ public:
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
 };
 
+/**
+ * @brief Computes undistortion and rectification maps for fisheye cameras (wide FOV)
+ */
+class FisheyeInitUndistortRectifyMapItem : public InterpreterItem {
+public:
+    FisheyeInitUndistortRectifyMapItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief Undistorts fisheye image using camera parameters
+ */
+class FisheyeUndistortItem : public InterpreterItem {
+public:
+    FisheyeUndistortItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief Computes rectification transforms for wide FOV fisheye stereo setup
+ */
+class FisheyeStereoRectifyItem : public InterpreterItem {
+public:
+    FisheyeStereoRectifyItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
 // ============================================================================
 // Depth Estimation
 // ============================================================================

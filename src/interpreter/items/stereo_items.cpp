@@ -23,6 +23,9 @@ void registerStereoItems(ItemRegistry& registry) {
     registry.add<InitUndistortRectifyMapItem>();
     registry.add<UndistortItem>();
     registry.add<UndistortPointsItem>();
+    registry.add<FisheyeInitUndistortRectifyMapItem>();
+    registry.add<FisheyeUndistortItem>();
+    registry.add<FisheyeStereoRectifyItem>();
     registry.add<DisparityWLSFilterItem>();
     registry.add<NormalizeDisparityItem>();
     registry.add<DisparityToDepthItem>();
@@ -694,6 +697,156 @@ ExecutionResult UndistortPointsItem::execute(const std::vector<RuntimeValue>& ar
     cv::undistortPoints(pointsOpt, undistorted, camMatOpt, distOpt);
     
     ctx.cacheManager->set(outputCache, undistorted);
+    
+    return ExecutionResult::ok(ctx.currentMat);
+}
+
+// ============================================================================
+// FisheyeInitUndistortRectifyMapItem
+// ============================================================================
+
+FisheyeInitUndistortRectifyMapItem::FisheyeInitUndistortRectifyMapItem() {
+    _functionName = "fisheye_init_undistort_rectify_map";
+    _description = "Computes undistortion and rectification maps for wide FOV fisheye cameras";
+    _category = "stereo";
+    _params = {
+        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
+        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
+        ParamDef::required("R", BaseType::STRING, "Rectification transform cache"),
+        ParamDef::required("new_cam_matrix", BaseType::STRING, "New camera matrix cache"),
+        ParamDef::optional("cache_prefix", BaseType::STRING, "Output maps cache prefix", "map")
+    };
+    _example = "fisheye_init_undistort_rectify_map(\"K\", \"D\", \"R\", \"P\", \"map\")";
+    _returnType = "mat";
+    _tags = {"undistort", "rectify", "map", "fisheye"};
+}
+
+ExecutionResult FisheyeInitUndistortRectifyMapItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string camMatCache = args[0].asString();
+    std::string distCache = args[1].asString();
+    std::string rCache = args[2].asString();
+    std::string newCamCache = args[3].asString();
+    std::string prefix = args.size() > 4 ? args[4].asString() : "map";
+    
+    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
+    cv::Mat distOpt = ctx.cacheManager->get(distCache);
+    cv::Mat rOpt = ctx.cacheManager->get(rCache);
+    cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
+    
+    if (camMatOpt.empty() || distOpt.empty() || rOpt.empty() || newCamOpt.empty()) {
+        return ExecutionResult::fail("Required matrices not found in cache");
+    }
+    
+    cv::Mat map1, map2;
+    cv::fisheye::initUndistortRectifyMap(camMatOpt, distOpt, rOpt, newCamOpt, 
+                                         ctx.currentMat.size(), CV_32FC1, map1, map2);
+    
+    ctx.cacheManager->set(prefix + "1", map1);
+    ctx.cacheManager->set(prefix + "2", map2);
+    
+    return ExecutionResult::ok(ctx.currentMat);
+}
+
+// ============================================================================
+// FisheyeUndistortItem
+// ============================================================================
+
+FisheyeUndistortItem::FisheyeUndistortItem() {
+    _functionName = "fisheye_undistort";
+    _description = "Undistorts fisheye image using wide FOV camera parameters";
+    _category = "stereo";
+    _params = {
+        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
+        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
+        ParamDef::optional("new_cam_matrix", BaseType::STRING, "New camera matrix cache", "")
+    };
+    _example = "fisheye_undistort(\"K\", \"D\")";
+    _returnType = "mat";
+    _tags = {"undistort", "calibration", "fisheye"};
+}
+
+ExecutionResult FisheyeUndistortItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string camMatCache = args[0].asString();
+    std::string distCache = args[1].asString();
+    std::string newCamCache = args.size() > 2 ? args[2].asString() : "";
+    
+    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
+    cv::Mat distOpt = ctx.cacheManager->get(distCache);
+    
+    if (camMatOpt.empty() || distOpt.empty()) {
+        return ExecutionResult::fail("Camera matrix or distortion coeffs not found");
+    }
+    
+    cv::Mat newCamMatrix;
+    if (!newCamCache.empty()) {
+        cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
+        if (!newCamOpt.empty()) {
+            newCamMatrix = newCamOpt;
+        }
+    }
+    
+    cv::Mat result;
+    cv::fisheye::undistortImage(ctx.currentMat, result, camMatOpt, distOpt, newCamMatrix);
+    
+    return ExecutionResult::ok(result);
+}
+
+// ============================================================================
+// FisheyeStereoRectifyItem
+// ============================================================================
+
+FisheyeStereoRectifyItem::FisheyeStereoRectifyItem() {
+    _functionName = "fisheye_stereo_rectify";
+    _description = "Computes rectification transforms for wide FOV fisheye stereo setup";
+    _category = "stereo";
+    _params = {
+        ParamDef::required("cam_matrix1", BaseType::STRING, "Left camera matrix cache"),
+        ParamDef::required("dist_coeffs1", BaseType::STRING, "Left distortion coeffs cache"),
+        ParamDef::required("cam_matrix2", BaseType::STRING, "Right camera matrix cache"),
+        ParamDef::required("dist_coeffs2", BaseType::STRING, "Right distortion coeffs cache"),
+        ParamDef::required("R", BaseType::STRING, "Rotation matrix cache"),
+        ParamDef::required("T", BaseType::STRING, "Translation vector cache"),
+        ParamDef::optional("cache_prefix", BaseType::STRING, "Output cache prefix", "rect_fisheye"),
+        ParamDef::optional("balance", BaseType::FLOAT, "Balance parameter between 0 and 1", 0.0),
+        ParamDef::optional("fov_scale", BaseType::FLOAT, "FOV scale parameter", 1.0)
+    };
+    _example = "fisheye_stereo_rectify(\"K1\", \"D1\", \"K2\", \"D2\", \"R\", \"T\", \"rect\", 0.0, 1.0)";
+    _returnType = "mat";
+    _tags = {"stereo", "rectify", "fisheye"};
+}
+
+ExecutionResult FisheyeStereoRectifyItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string K1Cache = args[0].asString();
+    std::string D1Cache = args[1].asString();
+    std::string K2Cache = args[2].asString();
+    std::string D2Cache = args[3].asString();
+    std::string RCache = args[4].asString();
+    std::string TCache = args[5].asString();
+    std::string prefix = args.size() > 6 ? args[6].asString() : "rect_fisheye";
+    double balance = args.size() > 7 ? args[7].asNumber() : 0.0;
+    double fov_scale = args.size() > 8 ? args[8].asNumber() : 1.0;
+    
+    cv::Mat K1 = ctx.cacheManager->get(K1Cache);
+    cv::Mat D1 = ctx.cacheManager->get(D1Cache);
+    cv::Mat K2 = ctx.cacheManager->get(K2Cache);
+    cv::Mat D2 = ctx.cacheManager->get(D2Cache);
+    cv::Mat R = ctx.cacheManager->get(RCache);
+    cv::Mat T = ctx.cacheManager->get(TCache);
+    
+    if (K1.empty() || D1.empty() || K2.empty() || D2.empty() || R.empty() || T.empty()) {
+        return ExecutionResult::fail("Required matrices for stereo rectification not found in cache");
+    }
+    
+    cv::Mat R1, R2, P1, P2, Q;
+    cv::fisheye::stereoRectify(K1, D1, K2, D2, ctx.currentMat.size(), R, T,
+                              R1, R2, P1, P2, Q, cv::fisheye::CALIB_ZERO_DISPARITY,
+                              ctx.currentMat.size(), balance, fov_scale);
+                              
+    ctx.cacheManager->set(prefix + "_R1", R1);
+    ctx.cacheManager->set(prefix + "_R2", R2);
+    ctx.cacheManager->set(prefix + "_P1", P1);
+    ctx.cacheManager->set(prefix + "_P2", P2);
+    ctx.cacheManager->set(prefix + "_Q", Q);
     
     return ExecutionResult::ok(ctx.currentMat);
 }
