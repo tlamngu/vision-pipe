@@ -265,7 +265,7 @@ std::string generateGrammar(const visionpipe::ItemRegistry& registry) {
     o << indent(3) << "\"patterns\": [\n";
     o << indent(4) << "{\n";
     o << indent(5) << "\"name\": \"keyword.control.execution.vsp\",\n";
-    o << indent(5) << "\"match\": \"\\\\b(exec_seq|exec_multi|exec_loop|exec_nasync|exec_interval|exec_interval_multi|exec_rt_seq|exec_rt_multi|exec_fork|no_interval)\\\\b\"\n";
+    o << indent(5) << "\"match\": \"\\\\b(exec_seq|exec_multi|exec_sync|exec_loop|exec_nasync|exec_interval|exec_interval_multi|exec_rt_seq|exec_rt_multi|exec_fork|no_interval)\\\\b\"\n";
     o << indent(4) << "}\n";
     o << indent(3) << "]\n";
     o << indent(2) << "},\n";

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * VisionPipe CLI - Main entry point
  * 
  * A full-featured command-line interface for VisionPipe runtime.
@@ -85,7 +85,8 @@ struct CLIOptions {
     std::string outputDir = ".";
     std::string outputFormat = "html";
     std::string pipelineName;  // Specific pipeline to run
-    std::string executeItem;   // Item to execute
+    std::string executeItem;   // Item to execute (single-line shorthand)
+    std::vector<std::string> extraArgs; // Extra positional args after the main one
     bool verbose = false;
     bool quiet = false;
     bool help = false;
@@ -107,7 +108,7 @@ void printBanner() {
     std::cout << R"(
  _    ___      _             ____  _            
 | |  / (_)____(_)___  ____  / __ \(_)___  ___   
-| | / / / ___/ / __ \/ __ \/ /_/ / / __ \/ _ \  
+| | / / / ___/ / __ \/ __ \/ /_/ / / __ \/ _ \
 | |/ / (__  ) / /_/ / / / / ____/ / /_/ /  __/  
 |___/_/____/_/\____/_/ /_/_/   /_/ .___/\___/   
                                 /_/             
@@ -137,7 +138,8 @@ Commands:
   serve               Start documentation web server
   version             Show version information
   help                Show this help message
-  execute <item>      Execute a single interpreter item directly
+  execute [code]      Execute VisionPipe code directly
+  repl                Start an interactive multiline REPL session
 
 Run Options:
   --param, -p key=value    Set initial pipeline parameter (repeatable)
@@ -151,6 +153,16 @@ Run Options:
   --throughput-interval N  Refresh interval in seconds (default: 1.0, requires --throughput)
   --latency                Enable latency percentile mode (p50/p95/p99/max per pipeline,
                            includes exec_fork child processes via shared-memory arena)
+
+Execute Options:
+  visionpipe execute 'code'        Execute a single-line item call
+  visionpipe execute -             Read full VSP source from stdin
+  visionpipe execute               Read full VSP source from stdin (same as -)
+  echo 'code' | visionpipe execute Read piped code as VSP body statements
+  visionpipe execute << 'EOF'      Heredoc with multiline VSP body statements
+    resize(640, 480)
+    imshow("window")
+  EOF
 
 Docs Options:
   --output, -o <dir>       Output directory (default: current)
@@ -170,6 +182,8 @@ Examples:
   visionpipe docs --output ./docs --format html
   visionpipe serve --port 3000
   visionpipe execute 'libcam_list_controls()'
+  visionpipe execute -                 # read full .vsp source from stdin
+  visionpipe repl                      # interactive multiline REPL
 
 Environment Variables:
   VISIONPIPE_LOG_LEVEL     Set log level (debug, info, warn, error)
@@ -245,7 +259,22 @@ CLIOptions parseArgs(int argc, char* argv[]) {
     }
 
     if (opts.command == "execute" && argc > 2) {
-        opts.executeItem = argv[2];
+        // Collect all non-flag positional args after 'execute' as the code body.
+        // Multiple args are joined with newlines so the user can pass
+        // each pipeline statement as a separate quoted shell argument.
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--verbose" || a == "-v") { opts.verbose = true; continue; }
+            if (a == "--quiet"   || a == "-q") { opts.quiet   = true; continue; }
+            if (opts.executeItem.empty()) {
+                opts.executeItem = a;
+            } else {
+                opts.executeItem += "\n" + a;
+            }
+        }
+    }
+    if (opts.command == "repl") {
+        // repl has no positional args; flags are parsed in the loop below.
     }
     
     for (int i = 2; i < argc; i++) {
@@ -753,38 +782,344 @@ int cmdDocs(const CLIOptions& opts) {
 // Command: execute
 // ============================================================================
 
-int cmdExecute(const CLIOptions& opts) {
-    if (opts.executeItem.empty()) {
-        std::cerr << "Error: No item specified for execution" << std::endl;
-        std::cerr << "Usage: visionpipe execute \"item_name(args)\"" << std::endl;
-        return 1;
-    }
+// ============================================================================
+// Shared helper: build and run a VSP source string in a throw-safe Runtime
+// ============================================================================
 
-    std::stringstream ss;
-    ss << "pipeline execute\n"
-       << "  " << opts.executeItem << "\n"
-       << "end\n"
-       << "exec_seq execute\n";
-
-    std::string source = ss.str();
-
+static int runVspSource(const std::string& source, const CLIOptions& opts,
+                        const std::string& sourceName = "command_line") {
     try {
         RuntimeConfig config;
         config.enableDisplay = opts.enableDisplay;
         config.enableLogging = opts.verbose;
-        
+
         Runtime runtime(config);
         runtime.loadBuiltins();
 
-        if (opts.verbose) {
-            std::cout << "[VisionPipe] Executing item: " << opts.executeItem << std::endl;
-        }
+        // Register signal handler so Ctrl+C works inside execute/repl too
+        g_runtime = &runtime;
+        std::signal(SIGINT, signalHandler);
+#ifndef _WIN32
+        std::signal(SIGTERM, signalHandler);
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
 
-        return runtime.runSource(source, "command_line");
+        int rc = runtime.runSource(source, sourceName);
+        g_runtime = nullptr;
+        return rc;
+    } catch (const ParseError& e) {
+        std::cerr << "[Parse Error] " << e.what() << std::endl;
+        std::cerr << "  at " << e.location().toString() << std::endl;
+        return 1;
+    } catch (const LexerError& e) {
+        std::cerr << "[Lexer Error] " << e.what() << std::endl;
+        std::cerr << "  at " << e.location().toString() << std::endl;
+        return 1;
     } catch (const std::exception& e) {
         std::cerr << "[Error] " << e.what() << std::endl;
         return 1;
     }
+}
+
+// ============================================================================
+// Multiline balance checker
+// Returns true when all open parens/brackets are closed and there is no
+// unterminated string literal.  Used by both execute (stdin) and repl.
+// ============================================================================
+
+static bool isBalanced(const std::string& src) {
+    int  parenDepth   = 0;
+    int  bracketDepth = 0;
+    char inString     = 0;   // 0, '"', or '\''
+    bool escape       = false;
+    bool inLineComment = false;
+
+    for (size_t i = 0; i < src.size(); ++i) {
+        char c = src[i];
+
+        // Newline always ends a line comment
+        if (c == '\n') {
+            inLineComment = false;
+            escape = false;
+            continue;
+        }
+        if (inLineComment) continue;
+
+        if (escape) { escape = false; continue; }
+
+        if (inString) {
+            if (c == '\\') { escape = true; continue; }
+            if (c == inString) inString = 0;
+            continue;
+        }
+
+        // Outside a string: '#' starts a line comment
+        if (c == '#') { inLineComment = true; continue; }
+
+        switch (c) {
+            case '"': case '\'': inString = c; break;
+            case '(':  ++parenDepth;   break;
+            case ')':  --parenDepth;   break;
+            case '[':  ++bracketDepth; break;
+            case ']':  --bracketDepth; break;
+            default: break;
+        }
+    }
+    return parenDepth == 0 && bracketDepth == 0 && inString == 0;
+}
+
+// ============================================================================
+// Command: execute
+// ============================================================================
+
+int cmdExecute(const CLIOptions& opts) {
+    std::string body;
+
+    if (opts.executeItem.empty() || opts.executeItem == "-") {
+        // ── Stdin mode ────────────────────────────────────────────────────────
+        // Read ALL of stdin.  Supports:
+        //   visionpipe execute -
+        //   echo 'resize(640,480)' | visionpipe execute
+        //   visionpipe execute << 'EOF'
+        //     resize(640, 480)
+        //     imshow("w")
+        //   EOF
+        //
+        // If the content already looks like a complete .vsp program (contains
+        // 'pipeline' or 'exec_' keywords at the start of a line) it is run as-
+        // is.  Otherwise the lines are treated as the body of an anonymous
+        // pipeline and wrapped automatically.
+        if (!opts.quiet) {
+            bool isTTY = isatty(fileno(stdin));
+            if (isTTY) {
+                std::cout << "[VisionPipe] Reading from stdin (Ctrl+D to finish)..." << std::endl;
+            }
+        }
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            body += line + "\n";
+        }
+    } else {
+        // ── Argument mode ─────────────────────────────────────────────────────
+        // The executeItem already has all shell args joined with newlines.
+        body = opts.executeItem;
+    }
+
+    if (body.empty()) {
+        std::cerr << "Error: No code to execute." << std::endl;
+        std::cerr << "Usage:" << std::endl;
+        std::cerr << "  visionpipe execute 'resize(640,480)'" << std::endl;
+        std::cerr << "  visionpipe execute -   (read from stdin)" << std::endl;
+        std::cerr << "  visionpipe repl        (interactive REPL)" << std::endl;
+        return 1;
+    }
+
+    // Detect whether the body is already a complete .vsp program or bare statements.
+    // A complete program contains a top-level 'pipeline' or 'exec_' keyword.
+    bool isFullProgram = false;
+    {
+        std::istringstream check(body);
+        std::string ln;
+        while (std::getline(check, ln)) {
+            // Strip leading whitespace for the check
+            size_t start = ln.find_first_not_of(" \t");
+            if (start == std::string::npos) continue;
+            std::string stripped = ln.substr(start);
+            if (stripped.substr(0, 8) == "pipeline" ||
+                stripped.substr(0, 8) == "exec_seq" ||
+                stripped.substr(0, 9) == "exec_loop" ||
+                stripped.substr(0, 10) == "exec_multi" ||
+                stripped.substr(0, 9) == "exec_fork" ||
+                stripped.substr(0, 6) == "import" ||
+                stripped.substr(0, 6) == "params" ||
+                stripped.substr(0, 6) == "global" ||
+                stripped.substr(0, 6) == "config") {
+                isFullProgram = true;
+                break;
+            }
+        }
+    }
+
+    std::string source;
+    if (isFullProgram) {
+        source = body;
+        if (opts.verbose) {
+            std::cout << "[VisionPipe] Executing as full program (" << body.size() << " bytes)" << std::endl;
+        }
+    } else {
+        // Wrap bare statements in an anonymous pipeline
+        source  = "pipeline execute\n";
+        // Indent each line for cleaner error messages
+        std::istringstream wrap(body);
+        std::string ln;
+        while (std::getline(wrap, ln)) {
+            source += "    " + ln + "\n";
+        }
+        source += "end\n";
+        source += "exec_seq execute\n";
+        if (opts.verbose) {
+            std::cout << "[VisionPipe] Executing as pipeline body (" << body.size() << " bytes)" << std::endl;
+        }
+    }
+
+    return runVspSource(source, opts, "execute");
+}
+
+// ============================================================================
+// Command: repl  (interactive multiline REPL)
+// ============================================================================
+
+int cmdRepl(const CLIOptions& opts) {
+    // Print welcome banner
+    if (!opts.quiet) {
+        std::cout << "VisionPipe Interactive REPL" << std::endl;
+        std::cout << "----------------------------" << std::endl;
+        std::cout << "Type VisionPipe statements.  Multi-line input is supported:" << std::endl;
+        std::cout << "  - Open a parenthesis '(' or bracket '[' and continue on the next line." << std::endl;
+        std::cout << "  - The block is submitted automatically when all brackets are closed." << std::endl;
+        std::cout << "  - Type 'run' on its own line to force-execute accumulated input." << std::endl;
+        std::cout << "  - Type 'clear' to discard the current buffer." << std::endl;
+        std::cout << "  - Type 'quit' or press Ctrl+D to exit." << std::endl;
+        std::cout << std::endl;
+    }
+
+    // Each submitted block of code gets its own execution session with a
+    // shared Runtime so that global cache persists across submissions.
+    RuntimeConfig config;
+    config.enableDisplay = opts.enableDisplay;
+    config.enableLogging = opts.verbose;
+
+    Runtime runtime(config);
+    runtime.loadBuiltins();
+    g_runtime = &runtime;
+    std::signal(SIGINT, signalHandler);
+#ifndef _WIN32
+    std::signal(SIGTERM, signalHandler);
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
+    std::string buffer;      // accumulated multiline input
+    bool inBlock = false;    // inside an open paren/bracket
+
+    auto prompt = [&]() -> const char* {
+        return inBlock ? "...  " : "vsp> ";
+    };
+
+    auto submitBuffer = [&]() -> int {
+        if (buffer.empty()) return 0;
+
+        // Detect whether it's a full program or bare statements
+        bool isFullProgram = false;
+        std::istringstream check(buffer);
+        std::string ln;
+        while (std::getline(check, ln)) {
+            size_t s = ln.find_first_not_of(" \t");
+            if (s == std::string::npos) continue;
+            std::string t = ln.substr(s);
+            if (t.substr(0, 8) == "pipeline" ||
+                t.substr(0, 8) == "exec_seq" ||
+                t.substr(0, 9) == "exec_loop" ||
+                t.substr(0, 10) == "exec_multi" ||
+                t.substr(0, 9) == "exec_fork" ||
+                t.substr(0, 6) == "import" ||
+                t.substr(0, 6) == "params" ||
+                t.substr(0, 6) == "global" ||
+                t.substr(0, 6) == "config") {
+                isFullProgram = true;
+                break;
+            }
+        }
+
+        std::string source;
+        if (isFullProgram) {
+            source = buffer;
+        } else {
+            source = "pipeline execute\n";
+            std::istringstream wrap(buffer);
+            while (std::getline(wrap, ln)) {
+                source += "    " + ln + "\n";
+            }
+            source += "end\nexec_seq execute\n";
+        }
+
+        try {
+            int rc = runtime.runSource(source, "repl");
+            if (rc != 0 && !opts.quiet) {
+                std::cerr << "[repl] Exited with code " << rc << std::endl;
+            }
+            return rc;
+        } catch (const ParseError& e) {
+            std::cerr << "[Parse Error] " << e.what() << std::endl;
+            std::cerr << "  at " << e.location().toString() << std::endl;
+            return 1;
+        } catch (const LexerError& e) {
+            std::cerr << "[Lexer Error] " << e.what() << std::endl;
+            std::cerr << "  at " << e.location().toString() << std::endl;
+            return 1;
+        } catch (const std::exception& e) {
+            std::cerr << "[Error] " << e.what() << std::endl;
+            return 1;
+        }
+    };
+
+    std::string line;
+    while (true) {
+        if (!opts.quiet) {
+            std::cout << prompt() << std::flush;
+        }
+        if (!std::getline(std::cin, line)) {
+            // EOF (Ctrl+D)
+            if (!buffer.empty()) {
+                std::cout << std::endl;
+                submitBuffer();
+            }
+            break;
+        }
+
+        // Built-in REPL commands (only recognised at the start of a fresh line
+        // when there's no accumulated buffer, or as explicit control words)
+        {
+            std::string trimmed = line;
+            size_t ts = trimmed.find_first_not_of(" \t");
+            if (ts != std::string::npos) trimmed = trimmed.substr(ts);
+            size_t te = trimmed.find_last_not_of(" \t");
+            if (te != std::string::npos) trimmed = trimmed.substr(0, te + 1);
+
+            if (trimmed == "quit" || trimmed == "exit" || trimmed == "q") {
+                break;
+            }
+            if (trimmed == "clear") {
+                buffer.clear();
+                inBlock = false;
+                if (!opts.quiet) std::cout << "[repl] Buffer cleared." << std::endl;
+                continue;
+            }
+            if (trimmed == "run") {
+                submitBuffer();
+                buffer.clear();
+                inBlock = false;
+                continue;
+            }
+        }
+
+        buffer += line + "\n";
+
+        // Check if all open brackets/parens are closed
+        inBlock = !isBalanced(buffer);
+
+        if (!inBlock) {
+            // All brackets closed: submit immediately
+            submitBuffer();
+            buffer.clear();
+        }
+        // else: wait for more input (the '...' prompt will show next iteration)
+    }
+
+    g_runtime = nullptr;
+    if (!opts.quiet) {
+        std::cout << "[VisionPipe] REPL session ended." << std::endl;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -814,6 +1149,8 @@ int main(int argc, char* argv[]) {
         result = cmdDocs(opts);
     } else if (opts.command == "execute") {
         result = cmdExecute(opts);
+    } else if (opts.command == "repl") {
+        result = cmdRepl(opts);
     } else {
         std::cerr << "Unknown command: " << opts.command << std::endl;
         std::cerr << "Run 'visionpipe help' for usage information" << std::endl;

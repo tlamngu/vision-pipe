@@ -337,6 +337,7 @@ void Postprocessing::scaleBoxes(std::vector<Detection>& detections,
 void Postprocessing::rescaleBoxesLetterbox(std::vector<Detection>& detections,
                                             cv::Size inputSize, cv::Size imageSize,
                                             float scale, int padX, int padY) {
+    (void)inputSize;
     for (auto& det : detections) {
         // Remove padding offset
         det.box.x -= padX;

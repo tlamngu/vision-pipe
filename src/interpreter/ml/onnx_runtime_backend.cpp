@@ -720,7 +720,6 @@ cv::Mat OnnxRuntimeModel::tensorToMat(const Ort::Value& tensor) {
     // Get tensor info
     auto tensorInfo = tensor.GetTensorTypeAndShapeInfo();
     auto shape = tensorInfo.GetShape();
-    auto elementType = tensorInfo.GetElementType();
     
     // Get data pointer
     const float* data = tensor.GetTensorData<float>();

@@ -899,7 +899,6 @@ ExecutionResult ModelOutputMatrixItem::execute(const std::vector<RuntimeValue>& 
     cv::Mat mat2d;
     if (output.dims > 2) {
         // Flatten multi-dim to 2D
-        int total = output.total();
         mat2d = output.reshape(1, 1);  // 1 row
     } else {
         mat2d = output;

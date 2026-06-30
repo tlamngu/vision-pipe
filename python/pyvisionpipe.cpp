@@ -221,6 +221,26 @@ PYBIND11_MODULE(pyvisionpipe, m) {
                 Tuple of (success: bool, frame: numpy.ndarray or None)
         )pbdoc")
 
+        // grab_frame_rt: returns (bool, numpy_array, timestamp_ns)
+        .def("grab_frame_rt", [](visionpipe::Session& self, const std::string& sinkName) -> py::tuple {
+            cv::Mat frame;
+            uint64_t timestampNs = 0;
+            bool ok = self.grabFrame(sinkName, frame, timestampNs);
+            if (ok && !frame.empty()) {
+                return py::make_tuple(true, mat_to_numpy(frame), timestampNs);
+            }
+            return py::make_tuple(false, py::none(), 0);
+        }, py::arg("sink_name"),
+        R"pbdoc(
+            Grab the latest frame from a named sink with timestamp (polling mode).
+
+            Args:
+                sink_name: Name matching a frame_sink("name") in the .vsp script
+
+            Returns:
+                Tuple of (success: bool, frame: numpy.ndarray or None, timestamp_ns: int)
+        )pbdoc")
+
         // on_frame: register a Python callback
         .def("on_frame", [](visionpipe::Session& self, const std::string& sinkName,
                             py::function callback) {
@@ -238,6 +258,25 @@ PYBIND11_MODULE(pyvisionpipe, m) {
             Args:
                 sink_name: Name matching a frame_sink("name") in the .vsp script
                 callback: Python callable(frame, seq)
+        )pbdoc")
+
+        // on_frame_rt: register a Python callback with timestamp
+        .def("on_frame_rt", [](visionpipe::Session& self, const std::string& sinkName,
+                            py::function callback) {
+            self.onFrameRt(sinkName, [callback](const cv::Mat& frame, uint64_t seq, uint64_t timestampNs) {
+                py::gil_scoped_acquire acquire;
+                py::array np_frame = mat_to_numpy(frame);
+                callback(np_frame, seq, timestampNs);
+            });
+        }, py::arg("sink_name"), py::arg("callback"),
+        R"pbdoc(
+            Register a real-time callback for frames from a named sink.
+
+            The callback signature: callback(frame: numpy.ndarray, seq: int, timestamp_ns: int)
+
+            Args:
+                sink_name: Name matching a frame_sink("name") in the .vsp script
+                callback: Python callable(frame, seq, timestamp_ns)
         )pbdoc")
 
         // on_frame_update: register a lightweight dirty-frame notification callback

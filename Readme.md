@@ -29,7 +29,7 @@ VisionPipe is designed for developers, researchers, and vision engineers who nee
 - **V4L2 Native Backend** *(new in v1.4.0)*: Direct V4L2 ioctl camera access on Linux, bypassing OpenCV's VideoCapture layer
 - **Cross-Platform**: Linux, macOS, Windows
 
-## Release Status (v1.4.0)
+## Release Status (v1.15.0)
 
 ⚠️ **Pre-Production Notice**: VisionPipe v1.x is not yet production-ready. Please review the stability status below.
 
@@ -408,6 +408,6 @@ VisionPipe is licensed under the **Versys-GPL-License-v1**. See [Versys-GPL-Lice
 
 ---
 
-**Current Version**: 1.4.0
+**Current Version**: 1.15.0
 
 VisionPipe is actively developed and maintained by Versys Engineers.

@@ -262,6 +262,9 @@ ExecutionResult ApproxPolyDPItem::execute(const std::vector<RuntimeValue>& args,
     double epsilon = args.size() > 0 ? args[0].asNumber() : 0.02;
     bool closed = args.size() > 1 ? args[1].asBool() : true;
     std::string cacheId = args.size() > 2 ? args[2].asString() : "contours";
+    (void)epsilon;
+    (void)closed;
+    (void)cacheId;
     
     // This is a utility - typically used in processing contours
     // For now, just pass through

@@ -85,6 +85,7 @@ class FrameShmConsumer;
  * @param frameNumber Monotonically increasing frame counter
  */
 using FrameCallback = std::function<void(const cv::Mat& frame, uint64_t frameNumber)>;
+using FrameRtCallback = std::function<void(const cv::Mat& frame, uint64_t frameNumber, uint64_t timestampNs)>;
 
 /**
  * @brief Callback type for frame-update notifications (no frame data)
@@ -169,6 +170,7 @@ public:
      * Multiple callbacks can be registered per sink.
      */
     void onFrame(const std::string& sinkName, FrameCallback callback);
+    void onFrameRt(const std::string& sinkName, FrameRtCallback callback);
 
     /**
      * @brief Register a frame-update (dirty) notification for a named sink
@@ -190,6 +192,7 @@ public:
      * @return true if a new frame was obtained
      */
     bool grabFrame(const std::string& sinkName, cv::Mat& frame);
+    bool grabFrame(const std::string& sinkName, cv::Mat& frame, uint64_t& timestampNs);
 
     /**
      * @brief Block and dispatch frame callbacks until the session ends
@@ -312,8 +315,10 @@ private:
         std::unique_ptr<FrameShmConsumer> consumer;
 #endif
         std::vector<FrameCallback> callbacks;
+        std::vector<FrameRtCallback> rtCallbacks;
         std::vector<FrameUpdateCallback> updateCallbacks; ///< Dirty-frame notification callbacks
         uint64_t lastDispatchedSeq = 0;
+        uint64_t lastTimestampNs = 0;
         bool connected = false;
         /// Timestamp of the last producer-liveness check (throttled to ~1 s)
         std::chrono::steady_clock::time_point lastLivenessCheck{};

@@ -151,6 +151,15 @@ void Session::onFrame(const std::string& sinkName, FrameCallback callback) {
     }
 }
 
+void Session::onFrameRt(const std::string& sinkName, FrameRtCallback callback) {
+    auto& sink = _sinks[sinkName];
+    sink.rtCallbacks.push_back(std::move(callback));
+
+    if (!sink.connected && _state.load() == SessionState::RUNNING) {
+        connectSink(sinkName);
+    }
+}
+
 void Session::onFrameUpdate(const std::string& sinkName, FrameUpdateCallback callback) {
     auto& sink = _sinks[sinkName];
     sink.updateCallbacks.push_back(std::move(callback));
@@ -161,6 +170,11 @@ void Session::onFrameUpdate(const std::string& sinkName, FrameUpdateCallback cal
 }
 
 bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame) {
+    uint64_t timestampNs = 0;
+    return grabFrame(sinkName, frame, timestampNs);
+}
+
+bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame, uint64_t& timestampNs) {
     auto it = _sinks.find(sinkName);
     if (it == _sinks.end()) {
         _sinks[sinkName]; // create entry
@@ -175,16 +189,6 @@ bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame) {
     }
 
 #ifdef VISIONPIPE_IPC_USE_ICEORYX2
-    // The stale-seq pre-check that used iox2FrameGetSeq() before calling
-    // receive() was a bug: iox2FrameGetSeq() returns lastReadSeq (the seq of
-    // the last *drained* sample), which equals lastDispatchedSeq after the
-    // first successful grab.  Every subsequent grab would hit the
-    // "cachedSeq == lastDispatchedSeq → return false" path even if new
-    // frames were sitting in the subscriber queue, because lastReadSeq only
-    // advances inside receive().
-    //
-    // Fix: always call receive() first; reject only if the returned seq has
-    // not advanced beyond what we already dispatched.
     cv::Mat received;
     if (!visionpipe::iox2_transport::iox2FrameRead(sink.ioxChannelName, received)) {
         return false;
@@ -194,13 +198,16 @@ bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame) {
     // Clone so the caller owns the data (iceoryx2 sample may be recycled).
     frame = received.clone();
     sink.lastDispatchedSeq = newSeq;
+    timestampNs = visionpipe::iox2_transport::iox2FrameGetTimestamp(sink.ioxChannelName);
+    sink.lastTimestampNs = timestampNs;
     return true;
 #else
     int rows, cols, type, step;
     const uint8_t* data;
     uint64_t seq;
+    uint64_t ts = 0;
 
-    if (!sink.consumer->readFrame(rows, cols, type, step, data, seq)) {
+    if (!sink.consumer->readFrame(rows, cols, type, step, data, seq, ts)) {
         return false;
     }
 
@@ -226,6 +233,8 @@ bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame) {
     // User should clone() if they need to hold onto the data
     frame = cv::Mat(rows, cols, type, const_cast<uint8_t*>(data), step);
     sink.lastDispatchedSeq = seq;
+    timestampNs = ts;
+    sink.lastTimestampNs = ts;
     return true;
 #endif
 }
@@ -470,13 +479,19 @@ int Session::dispatchSink(const std::string& /*sinkName*/, SinkConnection& sink)
     uint64_t newSeq = visionpipe::iox2_transport::iox2FrameGetSeq(sink.ioxChannelName);
     if (newSeq == sink.lastDispatchedSeq) return 0;
 
+    uint64_t timestampNs = visionpipe::iox2_transport::iox2FrameGetTimestamp(sink.ioxChannelName);
+
     for (auto& cb : sink.callbacks) {
         cb(frame, newSeq);
+    }
+    for (auto& cb : sink.rtCallbacks) {
+        cb(frame, newSeq, timestampNs);
     }
     for (auto& cb : sink.updateCallbacks) {
         cb(newSeq);
     }
     sink.lastDispatchedSeq = newSeq;
+    sink.lastTimestampNs = timestampNs;
     return 1;
 #else
     if (!sink.consumer || !sink.connected) return 0;
@@ -485,8 +500,9 @@ int Session::dispatchSink(const std::string& /*sinkName*/, SinkConnection& sink)
     int rows, cols, type, step;
     const uint8_t* data;
     uint64_t seq;
+    uint64_t timestampNs = 0;
 
-    if (!sink.consumer->readFrame(rows, cols, type, step, data, seq)) {
+    if (!sink.consumer->readFrame(rows, cols, type, step, data, seq, timestampNs)) {
         return 0;
     }
 
@@ -497,11 +513,15 @@ int Session::dispatchSink(const std::string& /*sinkName*/, SinkConnection& sink)
     for (auto& cb : sink.callbacks) {
         cb(frame, seq);
     }
+    for (auto& cb : sink.rtCallbacks) {
+        cb(frame, seq, timestampNs);
+    }
     for (auto& cb : sink.updateCallbacks) {
         cb(seq);
     }
 
     sink.lastDispatchedSeq = seq;
+    sink.lastTimestampNs = timestampNs;
     return 1;
 #endif
 }

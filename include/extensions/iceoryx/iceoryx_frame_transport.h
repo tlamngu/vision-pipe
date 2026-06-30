@@ -52,7 +52,7 @@ struct IceoryxFrameMeta {
     int32_t  type;      ///< cv::Mat type (CV_8UC1, CV_8UC3, etc.)
     int32_t  channels;
     uint64_t dataSize;  ///< Pixel data byte length (follows this struct)
-    uint8_t  _pad[8];   ///< Reserved / alignment
+    uint64_t timestampNs; ///< Nanosecond timestamp when the frame was published
 };
 
 // ============================================================================
@@ -88,7 +88,7 @@ bool iox2FrameCreate(const std::string& name, int width, int height, int type);
  * @param frame  Frame to publish
  * @return true on success
  */
-bool iox2FrameWrite(const std::string& name, const cv::Mat& frame);
+bool iox2FrameWrite(const std::string& name, const cv::Mat& frame, uint64_t timestampNs = 0);
 
 /**
  * @brief Receive the latest frame from the named Iceoryx2 channel.
@@ -114,6 +114,11 @@ bool iox2FrameRead(const std::string& name, cv::Mat& out);
  * returned without touching the iceoryx2 subscriber queue at all.
  */
 uint64_t iox2FrameGetSeq(const std::string& name);
+
+/**
+ * @brief Get the timestamp of the last received frame on the channel.
+ */
+uint64_t iox2FrameGetTimestamp(const std::string& name);
 
 // ============================================================================
 // Shutdown / cleanup

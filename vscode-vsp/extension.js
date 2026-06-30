@@ -59,7 +59,7 @@ function parseParamsFromDescription(description) {
 
 function buildKnowledgeBase(snippets) {
     const keywords = [
-        'pipeline', 'end', 'exec_seq', 'exec_multi', 'exec_loop', 'exec_interval',
+        'pipeline', 'end', 'exec_seq', 'exec_multi', 'exec_sync', 'exec_loop', 'exec_interval',
         'exec_interval_multi', 'exec_rt_seq', 'exec_rt_multi', 'exec_nasync', 'exec_fork',
         'no_interval', 'use', 'cache', 'global', 'let', 'params', 'on_params',
         'debug_start', 'debug_end'

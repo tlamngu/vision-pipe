@@ -1,4 +1,6 @@
 #include "interpreter/items/adaptive_brightness_items.h"
+#include "utils/gpu_utils.h"
+#include <opencv2/core/ocl.hpp>
 #include <iostream>
 #include <algorithm>
 #include <atomic>
@@ -191,6 +193,11 @@ static double computeMeanSubsampled(const cv::Mat& gray8, int step) {
 
     // When subsampling is requested, always use fast mean.
     if (subsample > 1 || mode == "mean") {
+#ifdef VISIONPIPE_OPENCL_ENABLED
+        if (cv::ocl::useOpenCL() && cv::ocl::haveOpenCL()) {
+            return gpuComputeMeanBrightness(gray, 0.0, 0.0, 1.0, 1.0, std::max(1, subsample));
+        }
+#endif
         return computeMeanSubsampled(gray, std::max(1, subsample));
     }
     // Default accurate path: histogram median.
@@ -397,7 +404,20 @@ ExecutionResult AdaptiveAutoBrightnessItem::execute(
     // ----------------------------------------------------------------
     // Retrieve or initialise PID state
     // ----------------------------------------------------------------
-    PIDState& state = _states[sourceId];
+    using PIDStateMap = std::map<std::string, PIDState>;
+    std::shared_ptr<PIDStateMap> statesPtr;
+    auto varIt = ctx.variables.find("__adaptive_brightness_states__");
+    if (varIt == ctx.variables.end()) {
+        statesPtr = std::make_shared<PIDStateMap>();
+        RuntimeValue rv;
+        rv.value = statesPtr;
+        rv.type = BaseType::ANY;
+        ctx.variables["__adaptive_brightness_states__"] = rv;
+    } else {
+        statesPtr = std::static_pointer_cast<PIDStateMap>(std::get<std::shared_ptr<void>>(varIt->second.value));
+    }
+    PIDStateMap& states = *statesPtr;
+    PIDState& state = states[sourceId];
 
     if (!state.initialised) {
         state.exposure    = (minExposure    + maxExposure)    / 2.0;
@@ -569,22 +589,23 @@ ExecutionResult AdaptiveAutoBrightnessResetItem::execute(
         const std::vector<RuntimeValue>& args,
         ExecutionContext& ctx)
 {
-    auto& registry = ItemRegistry::instance();
-    auto item = std::dynamic_pointer_cast<AdaptiveAutoBrightnessItem>(
-        registry.getItem("adaptive_auto_brightness"));
+    using PIDStateMap = std::map<std::string, AdaptiveAutoBrightnessItem::PIDState>;
+    std::string source = args.size() > 0 ? args[0].asString() : "";
 
-    if (!item) {
-        return ExecutionResult::fail(
-            "adaptive_auto_brightness_reset: adaptive_auto_brightness item not registered");
-    }
-
-    // Re-register a fresh instance to wipe all state
-    registry.registerItem(std::make_shared<AdaptiveAutoBrightnessItem>());
-
-    std::string src = args.size() > 0 ? args[0].asString() : "";
-    if (ctx.verbose) {
-        std::cout << "[adaptive_auto_brightness] reset"
-                  << (src.empty() ? " (all sources)" : (" source=" + src)) << "\n";
+    if (source.empty()) {
+        ctx.variables.erase("__adaptive_brightness_states__");
+        if (ctx.verbose) {
+            std::cout << "[adaptive_auto_brightness] reset: all sources" << std::endl;
+        }
+    } else {
+        auto varIt = ctx.variables.find("__adaptive_brightness_states__");
+        if (varIt != ctx.variables.end()) {
+            auto statesPtr = std::static_pointer_cast<PIDStateMap>(std::get<std::shared_ptr<void>>(varIt->second.value));
+            statesPtr->erase(source);
+        }
+        if (ctx.verbose) {
+            std::cout << "[adaptive_auto_brightness] reset: source=" << source << std::endl;
+        }
     }
 
     return ExecutionResult::ok(ctx.currentMat);

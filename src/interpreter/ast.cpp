@@ -155,6 +155,16 @@ std::string ExecMultiStmt::toString(int ind) const {
     return oss.str();
 }
 
+std::string ExecSyncStmt::toString(int ind) const {
+    std::ostringstream oss;
+    oss << indent(ind) << "exec_sync [\n";
+    for (const auto& ref : pipelineRefs) {
+        oss << ref->toString(ind + 1) << "\n";
+    }
+    oss << indent(ind) << "]";
+    return oss.str();
+}
+
 std::string ExecLoopStmt::toString(int ind) const {
     std::ostringstream oss;
     oss << indent(ind) << "exec_loop " << pipelineRef->toString(0);
@@ -303,6 +313,25 @@ std::string ParamRefExpr::toString(int ind) const {
     return indent(ind) + "@" + paramName;
 }
 
+std::string SubscriptExpr::toString(int ind) const {
+    return indent(ind) + object->toString(0) + "[" + index->toString(0) + "]";
+}
+
+std::string MemberCallExpr::toString(int ind) const {
+    std::ostringstream oss;
+    oss << indent(ind) << object->toString(0) << "." << methodName << "(";
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        oss << arguments[i]->toString(0);
+        if (i + 1 < arguments.size() || !namedArguments.empty()) oss << ", ";
+    }
+    for (size_t i = 0; i < namedArguments.size(); ++i) {
+        oss << namedArguments[i].first << "=" << namedArguments[i].second->toString(0);
+        if (i + 1 < namedArguments.size()) oss << ", ";
+    }
+    oss << ")";
+    return oss.str();
+}
+
 std::string ParamDeclStmt::toString(int ind) const {
     std::ostringstream oss;
     oss << indent(ind) << "params [\n";
@@ -448,6 +477,7 @@ std::vector<Program::CacheDependency> Program::analyzeCacheDependencies() const 
         analyzeExpr = [&](const std::shared_ptr<Expression>& expr, 
                           const std::string& currentPipeline, 
                           bool isWrite) {
+        (void)isWrite;
         if (!expr) return;
         
         switch (expr->nodeType) {

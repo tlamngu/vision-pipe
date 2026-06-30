@@ -1,5 +1,6 @@
 #include "interpreter/item_registry.h"
 #include "interpreter/tensor_types.h"
+#include "interpreter/dict_value.h"
 #include <sstream>
 #include <algorithm>
 #include <iomanip>
@@ -21,6 +22,7 @@ std::string baseTypeToString(BaseType type) {
         case BaseType::VECTOR: return "vector";
         case BaseType::MATRIX: return "matrix";
         case BaseType::ARRAY: return "array";
+        case BaseType::DICT: return "dict";
         case BaseType::CACHE_REF: return "cache_ref";
         case BaseType::ANY: return "any";
     }
@@ -37,6 +39,7 @@ BaseType stringToBaseType(const std::string& str) {
     if (str == "vector") return BaseType::VECTOR;
     if (str == "matrix") return BaseType::MATRIX;
     if (str == "array") return BaseType::ARRAY;
+    if (str == "dict") return BaseType::DICT;
     if (str == "cache_ref") return BaseType::CACHE_REF;
     if (str == "any") return BaseType::ANY;
     return BaseType::ANY;
@@ -79,6 +82,10 @@ double RuntimeValue::asNumber() const {
 std::string RuntimeValue::asString() const {
     if (std::holds_alternative<std::string>(value)) {
         return std::get<std::string>(value);
+    }
+    if (type == BaseType::DICT) {
+        auto d = asDict();
+        return d ? d->debugString() : "{}";
     }
     // Convert other types to string
     if (std::holds_alternative<int64_t>(value)) {
@@ -161,6 +168,13 @@ RuntimeValue RuntimeValue::fromMatrix(const Matrix& m) {
     return rv;
 }
 
+RuntimeValue RuntimeValue::fromDict(std::shared_ptr<DictValue> d) {
+    RuntimeValue rv;
+    rv.type = BaseType::DICT;
+    rv.value = std::static_pointer_cast<void>(d);
+    return rv;
+}
+
 Vector RuntimeValue::asVector() const {
     if (type == BaseType::VECTOR) {
         if (std::holds_alternative<std::shared_ptr<void>>(value)) {
@@ -218,6 +232,16 @@ Matrix RuntimeValue::asMatrix() const {
     throw std::runtime_error("Cannot convert " + typeString() + " to matrix");
 }
 
+std::shared_ptr<DictValue> RuntimeValue::asDict() const {
+    if (type == BaseType::DICT) {
+        if (std::holds_alternative<std::shared_ptr<void>>(value)) {
+            auto ptr = std::get<std::shared_ptr<void>>(value);
+            return std::static_pointer_cast<DictValue>(ptr);
+        }
+    }
+    throw std::runtime_error("Cannot convert " + typeString() + " to dict");
+}
+
 RuntimeValue RuntimeValue::toVector() const {
     return fromVector(asVector());
 }
@@ -253,6 +277,9 @@ std::string RuntimeValue::debugString() const {
         } else if (type == BaseType::MATRIX) {
             auto ptr = std::static_pointer_cast<Matrix>(std::get<std::shared_ptr<void>>(value));
             oss << ptr->toString();
+        } else if (type == BaseType::DICT) {
+            auto ptr = std::static_pointer_cast<DictValue>(std::get<std::shared_ptr<void>>(value));
+            oss << ptr->debugString(0);
         } else {
             oss << "shared_ptr";
         }
@@ -309,7 +336,7 @@ std::optional<std::string> InterpreterItem::validateArgs(const std::vector<Runti
                     typeMatch = arg.isBool();
                     break;
                 case BaseType::MAT:
-                    typeMatch = arg.isMat();
+                    typeMatch = arg.isMat() || arg.isVoid();
                     break;
                 case BaseType::ARRAY:
                     typeMatch = arg.isArray();

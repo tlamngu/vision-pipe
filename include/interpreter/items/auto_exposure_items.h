@@ -51,7 +51,6 @@ public:
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
     bool modifiesMat() const override { return false; }
 
-private:
     // Per-source state: keeps a sliding window of brightness readings
     struct AEState {
         std::deque<double> brightnessSamples;
@@ -59,6 +58,7 @@ private:
         bool initialised = false;
     };
 
+private:
     // Key = stringified source identifier (can be arbitrary)
     std::map<std::string, AEState> _states;
 };

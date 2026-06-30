@@ -646,6 +646,51 @@ public:
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
 };
 
+/**
+ * @brief delay_ms() - sleeps the current thread for a specified number of milliseconds
+ */
+class DelayMsItem : public InterpreterItem {
+public:
+    DelayMsItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief delay_us() - sleeps the current thread for a specified number of microseconds
+ */
+class DelayUsItem : public InterpreterItem {
+public:
+    DelayUsItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief get_time_ns() - returns the current system clock timestamp in nanoseconds since epoch
+ */
+class GetTimeNsItem : public InterpreterItem {
+public:
+    GetTimeNsItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief get_time_ms() - returns the current system clock timestamp in milliseconds since epoch
+ */
+class GetTimeMsItem : public InterpreterItem {
+public:
+    GetTimeMsItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief get_sync_time() - returns the current FrameSync timestamp in nanoseconds since epoch (0 if not in a sync block)
+ */
+class GetSyncTimeItem : public InterpreterItem {
+public:
+    GetSyncTimeItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
 // ============================================================================
 // Comparison Operations
 // ============================================================================

@@ -114,6 +114,7 @@ void Parser::synchronize() {
             case TokenType::KW_END:
             case TokenType::KW_EXEC_SEQ:
             case TokenType::KW_EXEC_MULTI:
+            case TokenType::KW_EXEC_SYNC:
             case TokenType::KW_EXEC_LOOP:
             case TokenType::KW_EXEC_INTERVAL:
             case TokenType::KW_NO_INTERVAL:
@@ -182,6 +183,7 @@ std::shared_ptr<Program> Parser::program() {
                     std::static_pointer_cast<OnParamsStmt>(s));
             } else if (check(TokenType::KW_EXEC_SEQ) || 
                        check(TokenType::KW_EXEC_MULTI) || 
+                       check(TokenType::KW_EXEC_SYNC) || 
                        check(TokenType::KW_EXEC_LOOP) ||
                        check(TokenType::KW_EXEC_INTERVAL) ||
                        check(TokenType::KW_NO_INTERVAL) ||
@@ -382,6 +384,7 @@ std::optional<CacheOutput> Parser::cacheOutputSpec() {
 std::shared_ptr<Statement> Parser::statement() {
     if (check(TokenType::KW_EXEC_SEQ)) return execSeqStatement();
     if (check(TokenType::KW_EXEC_MULTI)) return execMultiStatement();
+    if (check(TokenType::KW_EXEC_SYNC)) return execSyncStatement();
     if (check(TokenType::KW_EXEC_LOOP)) return execLoopStatement();
     if (check(TokenType::KW_EXEC_INTERVAL)) return execIntervalStatement();
     if (check(TokenType::KW_NO_INTERVAL)) return noIntervalStatement();
@@ -445,6 +448,24 @@ std::shared_ptr<Statement> Parser::execMultiStatement() {
     
     consume(TokenType::KW_EXEC_MULTI, "Expected 'exec_multi'");
     consume(TokenType::LBRACKET, "Expected '[' after 'exec_multi'");
+    
+    if (!check(TokenType::RBRACKET)) {
+        do {
+            stmt->pipelineRefs.push_back(expression());
+        } while (match(TokenType::OP_COMMA));
+    }
+    
+    consume(TokenType::RBRACKET, "Expected ']' after pipeline list");
+    
+    return stmt;
+}
+
+std::shared_ptr<Statement> Parser::execSyncStatement() {
+    auto stmt = std::make_shared<ExecSyncStmt>();
+    stmt->location = current().location;
+    
+    consume(TokenType::KW_EXEC_SYNC, "Expected 'exec_sync'");
+    consume(TokenType::LBRACKET, "Expected '[' after 'exec_sync'");
     
     if (!check(TokenType::RBRACKET)) {
         do {
@@ -949,6 +970,64 @@ std::shared_ptr<Expression> Parser::postfix() {
         }
     }
     
+    // Subscript and Member Call access
+    while (true) {
+        if (check(TokenType::LBRACKET)) {
+            advance(); // consume '['
+            auto idx = expression();
+            consume(TokenType::RBRACKET, "Expected ']' after subscript index");
+            auto sub = std::make_shared<SubscriptExpr>();
+            sub->location = expr->location;
+            sub->object = expr;
+            sub->index = idx;
+            expr = sub;
+        } else if (match(TokenType::OP_DOT)) {
+            Token nameToken = consume(TokenType::IDENTIFIER, "Expected member or method name after '.'");
+            if (check(TokenType::LPAREN)) {
+                consume(TokenType::LPAREN, "Expected '('");
+                auto memCall = std::make_shared<MemberCallExpr>();
+                memCall->location = expr->location;
+                memCall->object = expr;
+                memCall->methodName = nameToken.asString();
+                
+                if (!check(TokenType::RPAREN)) {
+                    bool seenNamedArg = false;
+                    do {
+                        if (check(TokenType::IDENTIFIER) && peek(1).type == TokenType::OP_ASSIGN) {
+                            seenNamedArg = true;
+                            Token argNameToken = advance();
+                            advance(); // consume '='
+                            auto val = expression();
+                            memCall->namedArguments.emplace_back(argNameToken.asString(), std::move(val));
+                        } else {
+                            if (seenNamedArg) {
+                                throw error("Positional argument cannot follow named argument");
+                            }
+                            memCall->arguments.push_back(expression());
+                        }
+                    } while (match(TokenType::OP_COMMA));
+                }
+                consume(TokenType::RPAREN, "Expected ')' after method arguments");
+                expr = memCall;
+            } else {
+                // Member property access (e.g. config.key -> config["key"])
+                auto sub = std::make_shared<SubscriptExpr>();
+                sub->location = expr->location;
+                sub->object = expr;
+                
+                auto keyLit = std::make_shared<LiteralExpr>();
+                keyLit->location = nameToken.location;
+                keyLit->value = nameToken.asString();
+                keyLit->valueType = ValueType::STRING;
+                
+                sub->index = keyLit;
+                expr = sub;
+            }
+        } else {
+            break;
+        }
+    }
+    
     return expr;
 }
 
@@ -1098,6 +1177,7 @@ bool Parser::isStatementStart() const {
     return checkAny({
         TokenType::KW_EXEC_SEQ,
         TokenType::KW_EXEC_MULTI,
+        TokenType::KW_EXEC_SYNC,
         TokenType::KW_EXEC_LOOP,
         TokenType::KW_EXEC_NASYNC,
         TokenType::KW_EXEC_FORK,

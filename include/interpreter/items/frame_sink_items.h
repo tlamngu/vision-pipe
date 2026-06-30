@@ -74,6 +74,15 @@ public:
 };
 
 /**
+ * @brief Publishes the current frame to a named shared-memory sink with a publication timestamp
+ */
+class FrameSinkRtItem : public InterpreterItem {
+public:
+    FrameSinkRtItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
  * @brief Closes a specific frame sink
  *
  * Parameters:

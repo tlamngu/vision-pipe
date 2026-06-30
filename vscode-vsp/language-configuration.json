@@ -23,12 +23,12 @@
   ],
   "folding": {
     "markers": {
-      "start": "^\\s*(pipeline|exec_seq|exec_multi|exec_loop|config|on_params|if|while|for)\\b",
+      "start": "^\\s*(pipeline|exec_seq|exec_multi|exec_sync|exec_loop|config|on_params|if|while|for)\\b",
       "end": "^\\s*end\\b"
     }
   },
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(pipeline|exec_seq|exec_multi|exec_loop|config|on_params|if|else|while|for)\\b.*$",
+    "increaseIndentPattern": "^\\s*(pipeline|exec_seq|exec_multi|exec_sync|exec_loop|config|on_params|if|else|while|for)\\b.*$",
     "decreaseIndentPattern": "^\\s*(end|else)\\b"
   },
   "wordPattern": "(@[a-zA-Z_][a-zA-Z0-9_]*)|(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)"

@@ -4,6 +4,8 @@
 #include <iostream>
 #include <sstream>
 #include <cmath>
+#include <thread>
+#include <chrono>
 
 namespace visionpipe {
 
@@ -59,6 +61,13 @@ void registerControlItems(ItemRegistry& registry) {
     registry.add<BitwiseOrItem>();
     registry.add<BitwiseXorItem>();
     registry.add<BitwiseNotItem>();
+
+    // Real-time operations
+    registry.add<DelayMsItem>();
+    registry.add<DelayUsItem>();
+    registry.add<GetTimeNsItem>();
+    registry.add<GetTimeMsItem>();
+    registry.add<GetSyncTimeItem>();
 }
 
 // ============================================================================
@@ -1249,6 +1258,114 @@ ExecutionResult BitwiseNotItem::execute(const std::vector<RuntimeValue>& args, E
     cv::bitwise_not(ctx.currentMat, result, mask);
     
     return ExecutionResult::ok(result);
+}
+
+// ============================================================================
+// DelayMsItem
+// ============================================================================
+
+DelayMsItem::DelayMsItem() {
+    _functionName = "delay_ms";
+    _description = "Sleeps the current execution thread for a specified number of milliseconds";
+    _category = "control";
+    _params = {
+        ParamDef::required("ms", BaseType::FLOAT, "Delay in milliseconds")
+    };
+    _example = "delay_ms(100)";
+    _returnType = "mat";
+    _tags = {"control", "delay", "sleep", "realtime"};
+}
+
+ExecutionResult DelayMsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    double ms = args[0].asNumber();
+    if (ms > 0.0) {
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms));
+    }
+    return ExecutionResult::ok(ctx.currentMat);
+}
+
+// ============================================================================
+// DelayUsItem
+// ============================================================================
+
+DelayUsItem::DelayUsItem() {
+    _functionName = "delay_us";
+    _description = "Sleeps the current execution thread for a specified number of microseconds";
+    _category = "control";
+    _params = {
+        ParamDef::required("us", BaseType::FLOAT, "Delay in microseconds")
+    };
+    _example = "delay_us(500)";
+    _returnType = "mat";
+    _tags = {"control", "delay", "sleep", "realtime"};
+}
+
+ExecutionResult DelayUsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    double us = args[0].asNumber();
+    if (us > 0.0) {
+        std::this_thread::sleep_for(std::chrono::duration<double, std::micro>(us));
+    }
+    return ExecutionResult::ok(ctx.currentMat);
+}
+
+// ============================================================================
+// GetTimeNsItem
+// ============================================================================
+
+GetTimeNsItem::GetTimeNsItem() {
+    _functionName = "get_time_ns";
+    _description = "Gets the current system time in nanoseconds since epoch";
+    _category = "control";
+    _params = {};
+    _example = "t = get_time_ns()";
+    _returnType = "float";
+    _tags = {"time", "timestamp", "realtime"};
+}
+
+ExecutionResult GetTimeNsItem::execute(const std::vector<RuntimeValue>&, ExecutionContext& ctx) {
+    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+    ).count();
+    return ExecutionResult::okWithMat(ctx.currentMat, RuntimeValue(static_cast<double>(ns)));
+}
+
+// ============================================================================
+// GetTimeMsItem
+// ============================================================================
+
+GetTimeMsItem::GetTimeMsItem() {
+    _functionName = "get_time_ms";
+    _description = "Gets the current system time in milliseconds since epoch";
+    _category = "control";
+    _params = {};
+    _example = "t = get_time_ms()";
+    _returnType = "float";
+    _tags = {"time", "timestamp", "realtime"};
+}
+
+ExecutionResult GetTimeMsItem::execute(const std::vector<RuntimeValue>&, ExecutionContext& ctx) {
+    uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+    ).count();
+    return ExecutionResult::okWithMat(ctx.currentMat, RuntimeValue(static_cast<double>(ms)));
+}
+
+// ============================================================================
+// GetSyncTimeItem
+// ============================================================================
+
+GetSyncTimeItem::GetSyncTimeItem() {
+    _functionName = "get_sync_time";
+    _description = "Gets the current FrameSync block start timestamp in nanoseconds (0 if not in a sync block)";
+    _category = "control";
+    _params = {};
+    _example = "t = get_sync_time()";
+    _returnType = "float";
+    _tags = {"time", "timestamp", "realtime", "sync"};
+}
+
+ExecutionResult GetSyncTimeItem::execute(const std::vector<RuntimeValue>&, ExecutionContext& ctx) {
+    return ExecutionResult::okWithMat(ctx.currentMat, RuntimeValue(static_cast<double>(ctx.syncTimestampNs)));
 }
 
 } // namespace visionpipe

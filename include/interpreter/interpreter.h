@@ -304,6 +304,8 @@ private:
         std::string              error;
         std::string              invName;
         std::vector<RuntimeValue> invArgs;
+        uint64_t                 startTimeNs{0};
+        uint64_t                 completionTimeNs{0};
     };
     struct MultiWorker {
         std::unique_ptr<Interpreter> interp;
@@ -314,6 +316,10 @@ private:
     std::vector<MultiWorker> _multiWorkers;
     // Sentinel: pipeline names at last init; used to detect topology changes.
     std::vector<std::string> _multiWorkerTopology;
+
+    // exec_sync worker pool
+    std::vector<MultiWorker> _syncWorkers;
+    std::vector<std::string> _syncWorkerTopology;
 
     // =========================================================================
     // exec_interval worker pool
@@ -431,7 +437,31 @@ private:
         std::atomic<ShmArena*> forkArena{nullptr};
         std::unordered_map<std::string, uint64_t> forkSnapCounts;
 
+        struct SyncGroupEntry {
+            std::atomic<uint64_t> callCount{0};
+            std::atomic<uint64_t> totalSkewNs{0};
+            std::atomic<uint64_t> minSkewNs{UINT64_MAX};
+            std::atomic<uint64_t> maxSkewNs{0};
+            std::unordered_map<std::string, std::atomic<uint64_t>> totalDurationNs;
+            std::mutex durationMutex;
+
+            void recordDuration(const std::string& pname, uint64_t durNs) {
+                std::lock_guard<std::mutex> lk(durationMutex);
+                auto it = totalDurationNs.find(pname);
+                if (it == totalDurationNs.end()) {
+                    totalDurationNs.emplace(std::piecewise_construct,
+                                            std::forward_as_tuple(pname),
+                                            std::forward_as_tuple(static_cast<uint64_t>(0)));
+                    it = totalDurationNs.find(pname);
+                }
+                it->second.fetch_add(durNs, std::memory_order_relaxed);
+            }
+        };
+        std::unordered_map<std::string, std::unique_ptr<SyncGroupEntry>> syncGroups;
+        std::mutex syncGroupsMutex;
+
         void record(const std::string& name, uint64_t durationNs);
+        void recordSync(const std::string& groupName, uint64_t skewNs, const std::unordered_map<std::string, uint64_t>& durations);
         void startPrinter(double intervalSec);
         void stopPrinter();
         ~ThroughputTable() { stopPrinter(); }
@@ -451,6 +481,7 @@ private:
     void execExpressionStmt(ExpressionStmt* stmt);
     void execExecSeq(ExecSeqStmt* stmt);
     void execExecMulti(ExecMultiStmt* stmt);
+    void execExecSync(ExecSyncStmt* stmt);
     void execExecLoop(ExecLoopStmt* stmt);
     void execExecInterval(ExecIntervalStmt* stmt);
     void execNoInterval(NoIntervalStmt* stmt);
@@ -480,6 +511,8 @@ private:
     RuntimeValue evalCacheAccess(CacheAccessExpr* expr);
     RuntimeValue evalCacheLoad(CacheLoadExpr* expr);
     RuntimeValue evalArray(ArrayExpr* expr);
+    RuntimeValue evalSubscript(SubscriptExpr* expr);  // dict[key] / array[i]
+    RuntimeValue evalMemberCall(MemberCallExpr* expr); // object.method(args)
     RuntimeValue evalParamRef(ParamRefExpr* expr);
     
     // Pipeline execution
@@ -504,6 +537,12 @@ private:
     void resetWorkerState(Interpreter& worker, const cv::Mat& inputMat,
                           std::shared_ptr<GlobalCacheData> sharedGlobal);
     void shutdownMultiWorkers();
+    
+    // exec_sync helpers
+    void initSyncWorkers(const std::vector<std::string>& names,
+                         std::shared_ptr<GlobalCacheData> sharedGlobal);
+    void shutdownSyncWorkers();
+
     void shutdownNasyncWorkers();
 };
 

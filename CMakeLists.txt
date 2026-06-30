@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(VisionPipe VERSION 1.4.0 LANGUAGES CXX)
+project(VisionPipe VERSION 1.15.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,10 +59,17 @@ endif()
 # Compiler Configuration
 # ============================================================================
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(-Wall -Wextra -Wpedantic)
+    add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
     if(VISIONPIPE_ENABLE_SIMD)
-        add_compile_options(-march=native)
-    endif()
+        message(STATUS "DEBUG SIMD: CMAKE_CROSSCOMPILING is equal to '${CMAKE_CROSSCOMPILING}'")
+         if(CMAKE_CROSSCOMPILING)
+            message(STATUS "DEBUG SIMD: Applying armv8.2-a optimization flags")
+             add_compile_options(-march=armv8.2-a)
+         else()
+            message(STATUS "DEBUG SIMD: Applying native host optimization flags")
+             add_compile_options(-march=native)
+         endif()
+     endif()
     if(VISIONPIPE_ENABLE_LTO)
         add_compile_options(-flto)
         add_link_options(-flto)
@@ -286,6 +293,7 @@ set(VISIONPIPE_CORE_SOURCES
     src/utils/Logger.cpp
     src/utils/shm_frame_transport.cpp
     src/utils/shm_zero_copy.cpp
+    src/utils/gpu_utils.cpp
 )
 
 set(VISIONPIPE_INTERPRETER_SOURCES
@@ -330,6 +338,8 @@ set(VISIONPIPE_ITEMS_SOURCES
     src/interpreter/items/stabilization_items.cpp
     src/interpreter/items/gpu_stabilization_items.cpp
     src/interpreter/items/shm_items.cpp
+    src/interpreter/items/yaml_items.cpp
+    src/interpreter/dict_value.cpp
 )
 
 # IP Stream sources (optional feature)

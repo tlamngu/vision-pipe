@@ -57,18 +57,17 @@ public:
 private:
 #ifdef VISIONPIPE_OPENCL_ENABLED
     /**
-     * Returns a compiled cv::ocl::Program for the Malvar-He-Cutler kernel.
+     * Returns a compiled cv::ocl::Program for the specified algorithm.
      * The program is lazily compiled and then cached (thread-safe).
      *
-     * @param verbose  Print build log on first compilation.
-     * @return         A valid program, or an empty program on failure.
+     * @param algorithm The demosaicing algorithm name.
+     * @param verbose   Print build log on first compilation.
+     * @return          A valid program, or an empty program on failure.
      */
-    cv::ocl::Program getMalvarProgram(bool verbose);
+    cv::ocl::Program getProgramForAlgorithm(const std::string& algorithm, bool verbose);
 
-    cv::ocl::Program _malvarProgram; ///< Cached compiled OCL program (empty until first use)
+    std::unordered_map<std::string, cv::ocl::Program> _programs; ///< Cached compiled OCL programs
     std::mutex       _programMutex;  ///< Guards lazy program compilation
-    bool             _programBuilt{false};
-    bool             _programOk{false};
 
     // Persistent GPU buffers — reused across frames to avoid per-frame
     // clCreateBuffer/clReleaseMemObject overhead (critical on Mali SoC).

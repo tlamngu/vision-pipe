@@ -266,9 +266,9 @@ bool shmArenaWrite(ShmArena* arena, const std::string& name,
             std::memcpy(dst + r * rowBytes, frame.ptr(r), rowBytes);
     }
 
-    // Publish: bump sequence, then update the latest buffer index.
-    slot->writeSeq.fetch_add(1, std::memory_order_release);
+    // Publish: update the latest buffer index first, then bump sequence.
     slot->writeIdx.store(nextBuf, std::memory_order_release);
+    slot->writeSeq.fetch_add(1, std::memory_order_release);
     // Stamp write time so the reader can measure IPC latency.
     slot->lastWriteNs.store(
         static_cast<uint64_t>(

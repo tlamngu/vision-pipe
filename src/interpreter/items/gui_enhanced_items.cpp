@@ -67,18 +67,6 @@ void registerGuiEnhancedItems(ItemRegistry& registry) {
     registry.add<UpdateWindowTitleItem>();
 }
 
-// Helper: Get numeric value from argument (variable or literal)
-static double getNumericValue(const RuntimeValue& arg, ExecutionContext& ctx) {
-    if (arg.isNumeric()) {
-        return arg.asNumber();
-    } else if (arg.isString()) {
-        std::string varName = arg.asString();
-        if (ctx.variables.find(varName) != ctx.variables.end()) {
-            return ctx.variables[varName].asNumber();
-        }
-    }
-    return 0.0;
-}
 
 // ============================================================================
 // TrackbarVarItem - Creates trackbar bound to a variable

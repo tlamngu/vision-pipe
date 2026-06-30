@@ -1,4 +1,6 @@
 #include "interpreter/items/auto_exposure_items.h"
+#include "utils/gpu_utils.h"
+#include <opencv2/core/ocl.hpp>
 #include <iostream>
 #include <algorithm>
 #include <numeric>
@@ -107,11 +109,33 @@ ExecutionResult AutoExposureItem::execute(const std::vector<RuntimeValue>& args,
         gray.convertTo(gray, CV_8U, 255.0);
     }
 
-    double meanBrightness = cv::mean(gray)[0];
+    double meanBrightness = 0.0;
+#ifdef VISIONPIPE_OPENCL_ENABLED
+    if (cv::ocl::useOpenCL() && cv::ocl::haveOpenCL()) {
+        meanBrightness = gpuComputeMeanBrightness(gray, 0.0, 0.0, 1.0, 1.0, 1);
+    } else {
+        meanBrightness = cv::mean(gray)[0];
+    }
+#else
+    meanBrightness = cv::mean(gray)[0];
+#endif
 
     // ---- State management (keyed by source or "default") ----
     std::string stateKey = ctx.lastSourceId.empty() ? "__default__" : ctx.lastSourceId;
-    AEState& state = _states[stateKey];
+    using AEStateMap = std::map<std::string, AEState>;
+    std::shared_ptr<AEStateMap> statesPtr;
+    auto varIt = ctx.variables.find("__auto_exposure_states__");
+    if (varIt == ctx.variables.end()) {
+        statesPtr = std::make_shared<AEStateMap>();
+        RuntimeValue rv;
+        rv.value = statesPtr;
+        rv.type = BaseType::ANY;
+        ctx.variables["__auto_exposure_states__"] = rv;
+    } else {
+        statesPtr = std::static_pointer_cast<AEStateMap>(std::get<std::shared_ptr<void>>(varIt->second.value));
+    }
+    AEStateMap& states = *statesPtr;
+    AEState& state = states[stateKey];
 
     if (!state.initialised) {
         // Bootstrap: start in the middle of the range
@@ -191,36 +215,22 @@ AutoExposureResetItem::AutoExposureResetItem() {
 ExecutionResult AutoExposureResetItem::execute(const std::vector<RuntimeValue>& args,
                                                ExecutionContext& ctx)
 {
-    // We need access to the AutoExposureItem's internal state.
-    // Since the registry stores a shared_ptr to each item we retrieve it.
-    auto& registry = ItemRegistry::instance();
-    auto aeItem = std::dynamic_pointer_cast<AutoExposureItem>(
-        registry.getItem("auto_exposure"));
-
-    if (!aeItem) {
-        return ExecutionResult::fail("auto_exposure_reset: auto_exposure item not registered");
-    }
-
-    // The reset item is a friend-like helper; we expose a public reset path.
-    // For simplicity, re-create by clearing state from outside — but since
-    // _states is private, we use a different approach: the item itself checks
-    // a context flag.  Instead, we'll just re-instantiate the item in the
-    // registry.  A cleaner approach: make AEState accessible.
-    // For now, we do a simple trick: register a fresh instance.
-
+    using AEStateMap = std::map<std::string, AutoExposureItem::AEState>;
     std::string source = args.size() > 0 ? args[0].asString() : "";
 
     if (source.empty()) {
-        // Reset all: replace with a fresh item
-        registry.registerItem(std::make_shared<AutoExposureItem>());
+        ctx.variables.erase("__auto_exposure_states__");
         if (ctx.verbose) {
             std::cout << "[AE] reset: all sources" << std::endl;
         }
     } else {
-        // Can't selectively reset without friend access, so reset all
-        registry.registerItem(std::make_shared<AutoExposureItem>());
+        auto varIt = ctx.variables.find("__auto_exposure_states__");
+        if (varIt != ctx.variables.end()) {
+            auto statesPtr = std::static_pointer_cast<AEStateMap>(std::get<std::shared_ptr<void>>(varIt->second.value));
+            statesPtr->erase(source);
+        }
         if (ctx.verbose) {
-            std::cout << "[AE] reset: source=" << source << " (full reset)" << std::endl;
+            std::cout << "[AE] reset: source=" << source << std::endl;
         }
     }
 

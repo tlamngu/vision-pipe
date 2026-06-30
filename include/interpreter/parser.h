@@ -131,6 +131,7 @@ private:
     std::shared_ptr<Statement> statement();
     std::shared_ptr<Statement> execSeqStatement();
     std::shared_ptr<Statement> execMultiStatement();
+    std::shared_ptr<Statement> execSyncStatement();
     std::shared_ptr<Statement> execLoopStatement();
     std::shared_ptr<Statement> execIntervalStatement();
     std::shared_ptr<Statement> noIntervalStatement();

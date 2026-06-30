@@ -1,9 +1,12 @@
 #include "interpreter/interpreter.h"
 #include "interpreter/parser.h"
 #include "interpreter/param_store.h"
+#include "interpreter/dict_value.h"
+#include "interpreter/items/yaml_items.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_threaded_group.h"
 #include "utils/shm_zero_copy.h"
+#include <opencv2/imgcodecs.hpp>
 #include <iostream>
 #include <fstream>
 #include <thread>
@@ -82,6 +85,9 @@ Interpreter::~Interpreter() {
 
     // Stop persistent exec_multi worker threads.
     shutdownMultiWorkers();
+
+    // Stop persistent exec_sync worker threads.
+    shutdownSyncWorkers();
 
     // Stop persistent exec_nasync worker threads.
     shutdownNasyncWorkers();
@@ -162,6 +168,9 @@ void Interpreter::executeStatement(std::shared_ptr<Statement> stmt) {
             break;
         case ASTNodeType::EXEC_MULTI_STMT:
             execExecMulti(static_cast<ExecMultiStmt*>(stmt.get()));
+            break;
+        case ASTNodeType::EXEC_SYNC_STMT:
+            execExecSync(static_cast<ExecSyncStmt*>(stmt.get()));
             break;
         case ASTNodeType::EXEC_LOOP_STMT:
             execExecLoop(static_cast<ExecLoopStmt*>(stmt.get()));
@@ -451,6 +460,9 @@ void Interpreter::registerPipelines(std::shared_ptr<Program> program) {
                         case ParamType::INT:    defVal = ParamValue(rv.asInt()); break;
                         case ParamType::FLOAT:  defVal = ParamValue(rv.asNumber()); break;
                         case ParamType::BOOL:   defVal = ParamValue(rv.asBool()); break;
+                        case ParamType::ARRAY:
+                        case ParamType::DICT:
+                        case ParamType::MAT:    defVal = ParamValue(rv.asString(), ptype); break;
                         default:                defVal = ParamValue(rv.asString()); break;
                     }
                 }
@@ -536,6 +548,100 @@ void Interpreter::shutdownMultiWorkers() {
     }
     _multiWorkers.clear();
     _multiWorkerTopology.clear();
+}
+
+void Interpreter::initSyncWorkers(const std::vector<std::string>& names,
+                                   std::shared_ptr<GlobalCacheData> sharedGlobal) {
+    shutdownSyncWorkers();
+
+    _syncWorkers.reserve(names.size());
+    _syncWorkerTopology = names;
+
+    for (const auto& name : names) {
+        MultiWorker w;
+        w.pipelineName = name;
+        w.sync = std::make_shared<MultiWorkerSync>();
+        w.interp = std::make_unique<Interpreter>(_config);
+
+        w.interp->_pipelines = _pipelines;
+        w.interp->_registry  = _registry;
+        if (_throughputTable) w.interp->_throughputTable = _throughputTable;
+
+        if (_paramStore) {
+            w.interp->_paramStore = _paramStore;
+        }
+
+        w.interp->_cacheManager.replaceGlobalData(sharedGlobal);
+        w.interp->_context.cacheManager = &w.interp->_cacheManager;
+
+        w.interp->_hasForkChildren = _hasForkChildren;
+        w.interp->_cacheManager.setHasForkChildren(_hasForkChildren);
+        w.interp->_cacheManager.setShmArena(_shmArena);
+
+        w.interp->_scopes.clear();
+        w.interp->_scopes.push_back(_scopes.empty() ? Scope{} : _scopes.front());
+
+        _syncWorkers.push_back(std::move(w));
+    }
+
+    for (size_t i = 0; i < _syncWorkers.size(); ++i) {
+        auto  syncPtr  = _syncWorkers[i].sync;
+        auto* interpRaw = _syncWorkers[i].interp.get();
+
+        _syncWorkers[i].thread = std::thread([syncPtr, interpRaw]() {
+            while (true) {
+                std::unique_lock<std::mutex> lk(syncPtr->mtx);
+                syncPtr->startCv.wait(lk, [&] { return syncPtr->hasWork || syncPtr->shutdown; });
+                if (syncPtr->shutdown) break;
+                syncPtr->hasWork = false;
+                std::string name  = syncPtr->invName;
+                std::vector<RuntimeValue> args = syncPtr->invArgs;
+                lk.unlock();
+
+                uint64_t tStart = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()
+                ).count();
+                {
+                    std::lock_guard<std::mutex> timeLk(syncPtr->mtx);
+                    syncPtr->startTimeNs = tStart;
+                }
+
+                try {
+                    interpRaw->executePipeline(name, args,
+                                               interpRaw->_context.currentMat);
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> errLk(syncPtr->mtx);
+                    syncPtr->error = e.what();
+                }
+
+                uint64_t tEnd = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()
+                ).count();
+
+                {
+                    std::lock_guard<std::mutex> doneLk(syncPtr->mtx);
+                    syncPtr->completionTimeNs = tEnd;
+                    syncPtr->workDone = true;
+                }
+                syncPtr->doneCv.notify_one();
+            }
+        });
+    }
+}
+
+void Interpreter::shutdownSyncWorkers() {
+    for (auto& w : _syncWorkers) {
+        if (w.sync) {
+            {
+                std::lock_guard<std::mutex> lk(w.sync->mtx);
+                w.sync->shutdown = true;
+            }
+            w.sync->startCv.notify_one();
+        }
+        if (w.thread.joinable()) w.thread.join();
+    }
+    _syncWorkers.clear();
+    _syncWorkerTopology.clear();
 }
 
 void Interpreter::shutdownNasyncWorkers() {
@@ -785,6 +891,132 @@ void Interpreter::execExecMulti(ExecMultiStmt* stmt) {
         std::lock_guard<std::mutex> lk(sync.mtx);
         if (!sync.error.empty()) {
             std::cerr << "[exec_multi] Error in pipeline '"
+                      << invocations[i].name << "': " << sync.error << "\n";
+        }
+    }
+}
+
+void Interpreter::execExecSync(ExecSyncStmt* stmt) {
+    struct Invocation {
+        std::string name;
+        std::vector<RuntimeValue> args;
+    };
+    std::vector<Invocation> invocations;
+    invocations.reserve(stmt->pipelineRefs.size());
+
+    for (auto& ref : stmt->pipelineRefs) {
+        Invocation inv;
+        if (auto* call = dynamic_cast<FunctionCallExpr*>(ref.get())) {
+            inv.name = call->functionName;
+            for (const auto& arg : call->arguments) {
+                inv.args.push_back(evalExpression(arg.get()));
+            }
+        } else if (auto* ident = dynamic_cast<IdentifierExpr*>(ref.get())) {
+            inv.name = ident->name;
+        } else {
+            continue;
+        }
+        invocations.push_back(std::move(inv));
+    }
+
+    if (invocations.empty()) return;
+
+    auto sharedGlobal = _cacheManager.getGlobalData();
+
+    std::vector<std::string> names;
+    names.reserve(invocations.size());
+    for (const auto& inv : invocations) names.push_back(inv.name);
+
+    if (_syncWorkerTopology != names) {
+        initSyncWorkers(names, sharedGlobal);
+    } else {
+        for (auto& w : _syncWorkers) {
+            w.interp->_cacheManager.replaceGlobalData(sharedGlobal);
+            w.interp->_context.cacheManager = &w.interp->_cacheManager;
+        }
+    }
+
+    cv::Mat inputMat = _context.currentMat;
+
+    uint64_t syncTimestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+    ).count();
+
+    for (size_t i = 0; i < invocations.size(); ++i) {
+        cv::Mat workerInput = inputMat;
+        resetWorkerState(*_syncWorkers[i].interp, workerInput, sharedGlobal);
+        
+        _syncWorkers[i].interp->_context.syncTimestampNs = syncTimestampNs;
+
+        auto& sync = *_syncWorkers[i].sync;
+        {
+            std::lock_guard<std::mutex> lk(sync.mtx);
+            sync.invName  = invocations[i].name;
+            sync.invArgs  = invocations[i].args;
+            sync.workDone = false;
+            sync.error.clear();
+            sync.hasWork  = true;
+        }
+        sync.startCv.notify_one();
+    }
+
+    for (size_t i = 0; i < invocations.size(); ++i) {
+        auto& sync = *_syncWorkers[i].sync;
+        std::unique_lock<std::mutex> lk(sync.mtx);
+        sync.doneCv.wait(lk, [&sync] { return sync.workDone; });
+    }
+
+    if (_throughputTable) {
+        std::vector<std::string> sortedNames;
+        sortedNames.reserve(invocations.size());
+        for (const auto& inv : invocations) {
+            sortedNames.push_back(inv.name);
+        }
+        std::sort(sortedNames.begin(), sortedNames.end());
+        std::string groupName;
+        for (size_t i = 0; i < sortedNames.size(); ++i) {
+            if (i > 0) groupName += "+";
+            groupName += sortedNames[i];
+        }
+
+        uint64_t minComp = UINT64_MAX;
+        uint64_t maxComp = 0;
+        std::unordered_map<std::string, uint64_t> durations;
+        for (size_t i = 0; i < invocations.size(); ++i) {
+            auto& sync = *_syncWorkers[i].sync;
+            uint64_t start = 0;
+            uint64_t comp = 0;
+            {
+                std::lock_guard<std::mutex> lk(sync.mtx);
+                start = sync.startTimeNs;
+                comp = sync.completionTimeNs;
+            }
+            if (comp < minComp) minComp = comp;
+            if (comp > maxComp) maxComp = comp;
+            uint64_t dur = (comp > start) ? (comp - start) : 0;
+            durations[invocations[i].name] = dur;
+        }
+        uint64_t skewNs = (maxComp > minComp) ? (maxComp - minComp) : 0;
+        _throughputTable->recordSync(groupName, skewNs, durations);
+    }
+
+    if (!_scopes.empty()) {
+        for (auto& w : _syncWorkers) {
+            if (!w.interp->_scopes.empty()) {
+                for (auto& [name, val] : w.interp->_scopes.front().variables) {
+                    if (!val.isVoid()) {
+                        _scopes.front().variables[name] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < invocations.size(); ++i) {
+        auto& sync = *_syncWorkers[i].sync;
+        std::lock_guard<std::mutex> lk(sync.mtx);
+        if (!sync.error.empty()) {
+            std::cerr << "[exec_sync] Error in pipeline '"
                       << invocations[i].name << "': " << sync.error << "\n";
         }
     }
@@ -1507,7 +1739,6 @@ void Interpreter::execExecFork(ExecForkStmt* stmt) {
         _stopRequested.store(false);
         _loopRunning = true;
         bool firstIteration = true;
-        using clock = std::chrono::steady_clock;
 
         while (!_stopRequested.load(std::memory_order_relaxed) &&
                !s_forkChildStopped.load(std::memory_order_relaxed)) {
@@ -1524,7 +1755,6 @@ void Interpreter::execExecFork(ExecForkStmt* stmt) {
                 _scopes.clear();
                 _scopes.emplace_back();
 
-                auto t0 = clock::now();
                 executePipeline(pname, args, cv::Mat());
                 // Per-pipeline timing is now handled inside executePipelineDecl
                 // for fork children (via the _shmArena path). No redundant
@@ -1845,6 +2075,10 @@ RuntimeValue Interpreter::evalExpression(Expression* expr) {
             return evalCacheLoad(static_cast<CacheLoadExpr*>(expr));
         case ASTNodeType::ARRAY_EXPR:
             return evalArray(static_cast<ArrayExpr*>(expr));
+        case ASTNodeType::SUBSCRIPT_EXPR:
+            return evalSubscript(static_cast<SubscriptExpr*>(expr));
+        case ASTNodeType::MEMBER_CALL_EXPR:
+            return evalMemberCall(static_cast<MemberCallExpr*>(expr));
         case ASTNodeType::PARAM_REF_EXPR:
             return evalParamRef(static_cast<ParamRefExpr*>(expr));
         default:
@@ -2039,7 +2273,35 @@ RuntimeValue Interpreter::evalBinary(BinaryExpr* expr) {
             setLocalVariable(ident->name, right);
             return right;
         }
-        reportError("Left side of assignment must be an identifier", expr->location);
+        if (auto* sub = dynamic_cast<SubscriptExpr*>(expr->left.get())) {
+            RuntimeValue containerVal = evalExpression(sub->object.get());
+            RuntimeValue keyVal = evalExpression(sub->index.get());
+            if (containerVal.isDict()) {
+                auto dict = containerVal.asDict();
+                if (dict) {
+                    dict->set(keyVal.asString(), right);
+                    if (auto* ident = dynamic_cast<IdentifierExpr*>(sub->object.get())) {
+                        setLocalVariable(ident->name, containerVal);
+                    }
+                }
+                return right;
+            } else if (containerVal.isArray()) {
+                auto& arr = const_cast<std::vector<RuntimeValue>&>(containerVal.asArray());
+                int64_t idx = keyVal.asInt();
+                if (idx >= 0 && static_cast<size_t>(idx) < arr.size()) {
+                    arr[static_cast<size_t>(idx)] = right;
+                    if (auto* ident = dynamic_cast<IdentifierExpr*>(sub->object.get())) {
+                        setLocalVariable(ident->name, containerVal);
+                    }
+                } else {
+                    reportError("Array index out of bounds: " + std::to_string(idx), expr->location);
+                }
+                return right;
+            }
+            reportError("Subscript assignment requires a dict or array", expr->location);
+            return RuntimeValue();
+        }
+        reportError("Left side of assignment must be an identifier or subscript", expr->location);
         return RuntimeValue();
     }
 
@@ -2281,8 +2543,160 @@ RuntimeValue Interpreter::evalParamRef(ParamRefExpr* expr) {
         case ParamType::FLOAT:  return RuntimeValue(pv.asFloat());
         case ParamType::STRING: return RuntimeValue(pv.asString());
         case ParamType::BOOL:   return RuntimeValue(pv.asBool());
+        case ParamType::ARRAY:
+        case ParamType::DICT: {
+            try {
+                return parseYamlString(pv.asString());
+            } catch (...) {
+                return RuntimeValue(pv.asString());
+            }
+        }
+        case ParamType::MAT: {
+            std::string path = pv.asString();
+            cv::Mat mat = cv::imread(path, cv::IMREAD_UNCHANGED);
+            if (!mat.empty()) {
+                return RuntimeValue(mat);
+            }
+            // Not a valid image path — fall back to string
+            return RuntimeValue(path);
+        }
         default:                return RuntimeValue(pv.asString());
     }
+}
+
+RuntimeValue Interpreter::evalSubscript(SubscriptExpr* expr) {
+    RuntimeValue container = evalExpression(expr->object.get());
+    RuntimeValue key = evalExpression(expr->index.get());
+    
+    if (container.isDict()) {
+        auto dict = container.asDict();
+        if (!dict) return RuntimeValue();
+        std::string k = key.asString();
+        const RuntimeValue* v = dict->find(k);
+        if (!v) return RuntimeValue();  // key not found -> void
+        return *v;
+    }
+    if (container.isArray()) {
+        const auto& arr = container.asArray();
+        int64_t idx = key.asInt();
+        if (idx < 0 || static_cast<size_t>(idx) >= arr.size()) {
+            reportError("Array index out of bounds: " + std::to_string(idx), expr->location);
+            return RuntimeValue();
+        }
+        return arr[static_cast<size_t>(idx)];
+    }
+    reportError("Subscript operator [] requires a dict or array", expr->location);
+    return RuntimeValue();
+}
+
+RuntimeValue Interpreter::evalMemberCall(MemberCallExpr* expr) {
+    RuntimeValue container = evalExpression(expr->object.get());
+    std::string method = expr->methodName;
+    
+    std::vector<RuntimeValue> args;
+    args.push_back(container);
+    for (const auto& arg : expr->arguments) {
+        args.push_back(evalExpression(arg.get()));
+    }
+    
+    std::string resolvedFunc;
+    if (container.isDict()) {
+        if (method == "available" || method == "has") {
+            resolvedFunc = "dict_has";
+        } else if (method == "get") {
+            resolvedFunc = "dict_get";
+        } else if (method == "set") {
+            resolvedFunc = "dict_set";
+        } else if (method == "keys") {
+            resolvedFunc = "dict_keys";
+        } else if (method == "remove") {
+            resolvedFunc = "dict_remove";
+        } else if (method == "size") {
+            resolvedFunc = "dict_size";
+        } else if (method == "to_array") {
+            resolvedFunc = "dict_to_array";
+        } else {
+            reportError("Unknown dict method: " + method, expr->location);
+            return RuntimeValue();
+        }
+    } else if (container.isArray()) {
+        if (method == "size" || method == "length") {
+            resolvedFunc = "array_size";
+        } else if (method == "get") {
+            resolvedFunc = "array_get";
+        } else if (method == "push" || method == "add") {
+            resolvedFunc = "array_push";
+        } else {
+            reportError("Unknown array method: " + method, expr->location);
+            return RuntimeValue();
+        }
+    } else {
+        reportError("Member call is only supported on dict or array", expr->location);
+        return RuntimeValue();
+    }
+    
+    auto item = _registry.getItem(resolvedFunc);
+    if (!item) {
+        reportError("Internal error: resolved method function not found: " + resolvedFunc, expr->location);
+        return RuntimeValue();
+    }
+    
+    if (!expr->namedArguments.empty()) {
+        const auto& paramDefs = item->params();
+        if (args.size() < paramDefs.size()) {
+            for (size_t i = args.size(); i < paramDefs.size(); ++i) {
+                if (paramDefs[i].defaultValue.has_value()) {
+                    args.push_back(*paramDefs[i].defaultValue);
+                } else {
+                    args.push_back(RuntimeValue());
+                }
+            }
+        }
+        for (const auto& [paramName, valExpr] : expr->namedArguments) {
+            RuntimeValue val = evalExpression(valExpr.get());
+            bool found = false;
+            for (size_t pi = 0; pi < paramDefs.size(); ++pi) {
+                if (paramDefs[pi].name == paramName) {
+                    if (pi >= args.size()) args.resize(pi + 1);
+                    args[pi] = std::move(val);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                reportError("Method '" + method + "' has no parameter '" + paramName + "'", expr->location);
+                return RuntimeValue();
+            }
+        }
+    }
+    
+    auto valErr = item->validateArgs(args);
+    if (valErr.has_value()) {
+        reportError(*valErr, expr->location);
+        return RuntimeValue();
+    }
+    
+    ExecutionResult result = item->execute(args, _context);
+    if (!result.success) {
+        reportError(result.error.value_or("Method execution failed"), expr->location);
+        return RuntimeValue();
+    }
+    
+    if (container.isDict() && (method == "set" || method == "remove")) {
+        if (auto* ident = dynamic_cast<IdentifierExpr*>(expr->object.get())) {
+            setLocalVariable(ident->name, container);
+        }
+    }
+    if (container.isArray() && method == "push") {
+        if (auto* ident = dynamic_cast<IdentifierExpr*>(expr->object.get())) {
+            setLocalVariable(ident->name, container);
+        }
+    }
+    
+    if (result.scalarValue.has_value()) {
+        return result.scalarValue.value();
+    }
+    return RuntimeValue(result.outputMat);
 }
 
 // ============================================================================
@@ -2515,6 +2929,40 @@ void Interpreter::ThroughputTable::record(const std::string& name, uint64_t dura
         .fetch_add(1, std::memory_order_relaxed);
 }
 
+void Interpreter::ThroughputTable::recordSync(const std::string& groupName, uint64_t skewNs, const std::unordered_map<std::string, uint64_t>& durations) {
+    SyncGroupEntry* entry = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(syncGroupsMutex);
+        auto it = syncGroups.find(groupName);
+        if (it == syncGroups.end()) {
+            syncGroups[groupName] = std::make_unique<SyncGroupEntry>();
+            it = syncGroups.find(groupName);
+        }
+        entry = it->second.get();
+    }
+
+    entry->callCount.fetch_add(1, std::memory_order_relaxed);
+    entry->totalSkewNs.fetch_add(skewNs, std::memory_order_relaxed);
+
+    // Lock-free min update
+    uint64_t curMin = entry->minSkewNs.load(std::memory_order_relaxed);
+    while (skewNs < curMin &&
+           !entry->minSkewNs.compare_exchange_weak(curMin, skewNs,
+                                               std::memory_order_relaxed))
+    { /* retry */ }
+
+    // Lock-free max update
+    uint64_t curMax = entry->maxSkewNs.load(std::memory_order_relaxed);
+    while (skewNs > curMax &&
+           !entry->maxSkewNs.compare_exchange_weak(curMax, skewNs,
+                                               std::memory_order_relaxed))
+    { /* retry */ }
+
+    for (const auto& [pname, durNs] : durations) {
+        entry->recordDuration(pname, durNs);
+    }
+}
+
 void Interpreter::ThroughputTable::stopPrinter() {
     if (!printerThread.joinable()) return;
     stop.store(true);
@@ -2680,6 +3128,82 @@ void Interpreter::ThroughputTable::startPrinter(double intervalSec) {
                         << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p99
                         << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.maxMs
                         << '\n';
+                }
+                std::cout << oss.str() << std::flush;
+            }
+
+            struct SyncGroupRow {
+                std::string groupName;
+                uint64_t callCount;
+                double avgSkewMs;
+                double minSkewMs;
+                double maxSkewMs;
+                std::vector<std::pair<std::string, double>> pipelineAvgDurationsMs;
+            };
+
+            std::vector<SyncGroupRow> syncRows;
+            {
+                std::unique_lock<std::mutex> lk(syncGroupsMutex);
+                for (auto& [gname, entry] : syncGroups) {
+                    uint64_t calls = entry->callCount.load(std::memory_order_relaxed);
+                    if (calls == 0) continue;
+                    uint64_t totalSkew = entry->totalSkewNs.load(std::memory_order_relaxed);
+                    uint64_t minSkew = entry->minSkewNs.load(std::memory_order_relaxed);
+                    uint64_t maxSkew = entry->maxSkewNs.load(std::memory_order_relaxed);
+
+                    double avgSkew = static_cast<double>(totalSkew) / 1e6 / calls;
+                    double minSkewMs = (minSkew == UINT64_MAX) ? 0.0 : (static_cast<double>(minSkew) / 1e6);
+                    double maxSkewMs = static_cast<double>(maxSkew) / 1e6;
+
+                    SyncGroupRow row;
+                    row.groupName = gname;
+                    row.callCount = calls;
+                    row.avgSkewMs = avgSkew;
+                    row.minSkewMs = minSkewMs;
+                    row.maxSkewMs = maxSkewMs;
+
+                    {
+                        std::lock_guard<std::mutex> durLk(entry->durationMutex);
+                        for (auto& [pname, durAtomic] : entry->totalDurationNs) {
+                            uint64_t totalDur = durAtomic.load(std::memory_order_relaxed);
+                            double avgDurMs = static_cast<double>(totalDur) / 1e6 / calls;
+                            row.pipelineAvgDurationsMs.push_back({pname, avgDurMs});
+                        }
+                    }
+                    std::sort(row.pipelineAvgDurationsMs.begin(), row.pipelineAvgDurationsMs.end());
+                    syncRows.push_back(std::move(row));
+                }
+            }
+
+            if (!syncRows.empty()) {
+                size_t maxGroupNameLen = 10;
+                for (const auto& r : syncRows) {
+                    maxGroupNameLen = std::max(maxGroupNameLen, r.groupName.size());
+                }
+                const int GW = static_cast<int>(maxGroupNameLen) + 2;
+                const int totalSyncWidth = GW + 8 + 14 + 14 + 14;
+                std::ostringstream oss;
+                oss << "\n[FrameSync] " << std::string(totalSyncWidth, '-') << '\n';
+                oss << "[FrameSync]  "
+                    << std::left  << std::setw(GW) << "Sync Group"
+                    << std::right << std::setw(8)  << "calls"
+                    << std::right << std::setw(14) << "avg skew ms"
+                    << std::right << std::setw(14) << "min skew ms"
+                    << std::right << std::setw(14) << "max skew ms"
+                    << '\n';
+                oss << "[FrameSync]  " << std::string(totalSyncWidth, '-') << '\n';
+                for (const auto& r : syncRows) {
+                    oss << "[FrameSync]  "
+                        << std::left  << std::setw(GW) << r.groupName
+                        << std::right << std::setw(8)  << r.callCount
+                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.avgSkewMs
+                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.minSkewMs
+                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.maxSkewMs
+                        << '\n';
+                    for (const auto& pd : r.pipelineAvgDurationsMs) {
+                        oss << "[FrameSync]    - " << pd.first << " avg work duration: " 
+                            << std::fixed << std::setprecision(3) << pd.second << " ms\n";
+                    }
                 }
                 std::cout << oss.str() << std::flush;
             }

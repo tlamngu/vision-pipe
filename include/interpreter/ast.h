@@ -81,11 +81,14 @@ enum class ASTNodeType {
     CACHE_LOAD_EXPR,    // "cache_id" -> item() pattern
     ARRAY_EXPR,
     PARAM_REF_EXPR,     // @param_name – live runtime parameter reference
+    SUBSCRIPT_EXPR,     // object[index]
+    MEMBER_CALL_EXPR,   // object.method(args)
     
     // Statements
     EXPRESSION_STMT,
     EXEC_SEQ_STMT,
     EXEC_MULTI_STMT,
+    EXEC_SYNC_STMT,
     EXEC_LOOP_STMT,
     EXEC_INTERVAL_STMT,
     NO_INTERVAL_STMT,
@@ -248,6 +251,32 @@ struct ParamRefExpr : Expression {
 };
 
 /**
+ * @brief Subscript expression: object[index]
+ */
+struct SubscriptExpr : Expression {
+    std::shared_ptr<Expression> object;
+    std::shared_ptr<Expression> index;
+
+    SubscriptExpr() : Expression(ASTNodeType::SUBSCRIPT_EXPR) {}
+
+    std::string toString(int ind = 0) const override;
+};
+
+/**
+ * @brief Member call expression: object.method(args)
+ */
+struct MemberCallExpr : Expression {
+    std::shared_ptr<Expression> object;
+    std::string methodName;
+    std::vector<std::shared_ptr<Expression>> arguments;
+    std::vector<std::pair<std::string, std::shared_ptr<Expression>>> namedArguments;
+
+    MemberCallExpr() : Expression(ASTNodeType::MEMBER_CALL_EXPR) {}
+
+    std::string toString(int ind = 0) const override;
+};
+
+/**
  * @brief Cache load expression: "cache_id" -> item() or cache_var -> item()
  * 
  * Loads cached Mat and pipes it as input to the function call.
@@ -301,6 +330,17 @@ struct ExecMultiStmt : Statement {
     std::vector<std::shared_ptr<Expression>> pipelineRefs;
     
     ExecMultiStmt() : Statement(ASTNodeType::EXEC_MULTI_STMT) {}
+    
+    std::string toString(int ind = 0) const override;
+};
+
+/**
+ * @brief exec_sync statement - execute pipelines in parallel and keep them synced
+ */
+struct ExecSyncStmt : Statement {
+    std::vector<std::shared_ptr<Expression>> pipelineRefs;
+    
+    ExecSyncStmt() : Statement(ASTNodeType::EXEC_SYNC_STMT) {}
     
     std::string toString(int ind = 0) const override;
 };
@@ -700,6 +740,7 @@ public:
     virtual void visit(ExpressionStmt& node) = 0;
     virtual void visit(ExecSeqStmt& node) = 0;
     virtual void visit(ExecMultiStmt& node) = 0;
+    virtual void visit(ExecSyncStmt& node) = 0;
     virtual void visit(ExecLoopStmt& node) = 0;
     virtual void visit(ExecIntervalStmt& node) = 0;
     virtual void visit(NoIntervalStmt& node) = 0;

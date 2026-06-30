@@ -62,7 +62,8 @@ struct FrameShmHeader {
     uint32_t dataSize;               // Actual frame data size in bytes
     std::atomic<int32_t> writerLock; // Simple spin-lock: 0=free, 1=writing
     int32_t producerPid;             // PID of the visionpipe process
-    uint8_t _pad[16];               // Reserved for future use
+    uint64_t timestampNs;            // nanosecond timestamp when the frame was published
+    uint8_t _pad[8];                 // Reserved for future use
 };
 
 /**
@@ -122,7 +123,7 @@ public:
      * @param type cv::Mat type
      * @param step Bytes per row
      */
-    void writeFrame(const uint8_t* data, int rows, int cols, int type, int step);
+    void writeFrame(const uint8_t* data, int rows, int cols, int type, int step, uint64_t timestampNs = 0);
 
     /**
      * @brief Close and unlink/destroy shared memory
@@ -172,7 +173,7 @@ public:
      * @return true if a frame is available
      */
     bool readFrame(int& rows, int& cols, int& type, int& step,
-                   const uint8_t*& data, uint64_t& seq);
+                   const uint8_t*& data, uint64_t& seq, uint64_t& timestampNs);
 
     /**
      * @brief Get last read sequence number

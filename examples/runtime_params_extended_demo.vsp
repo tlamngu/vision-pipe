@@ -1,0 +1,51 @@
+# runtime_params_extended_demo.vsp
+# Demonstrates the extended runtime parameter types: array, dict, and mat.
+#
+# Run with:
+#   visionpipe runtime_params_extended_demo.vsp
+#
+# Then set parameters at runtime via the param server:
+#   echo "SET lut [0,64,128,192,255]" | nc localhost <port>
+#   echo "SET calib {fx: 800, fy: 800, cx: 320, cy: 240}" | nc localhost <port>
+#   echo "SET input_image /path/to/image.jpg" | nc localhost <port>
+
+params [
+  lut: array = [0, 64, 128, 192, 255],
+  calib: dict = {fx: 800.0, fy: 800.0, cx: 320.0, cy: 240.0},
+  input_image: mat,
+  gain: float = 1.0,
+  mode: string = "passthrough"
+]
+
+# Show parsed array param
+on_params @lut
+  log("LUT updated, size =", @lut.size())
+  idx = 0
+  while idx < @lut.size()
+    log("  lut[" + str(idx) + "] =", @lut[idx])
+    idx = idx + 1
+  end
+end
+
+# Show parsed dict param
+on_params @calib
+  log("Calibration updated:")
+  log("  fx =", @calib["fx"])
+  log("  fy =", @calib["fy"])
+  log("  cx =", @calib["cx"])
+  log("  cy =", @calib["cy"])
+end
+
+# Mat param: if a file path is provided, it is auto-loaded with cv::imread
+on_params @input_image
+  log("New input image loaded, size =", mat_width(@input_image), "x", mat_height(@input_image))
+end
+
+pipeline main
+  # Use the LUT array to check a pixel intensity level
+  frame_in = frame_read()
+  gray = to_gray(frame_in)
+  log("Processing frame - gain:", @gain, "mode:", @mode)
+end
+
+exec_loop main

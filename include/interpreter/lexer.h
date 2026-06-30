@@ -28,6 +28,7 @@ enum class TokenType {
     KW_CACHE,           // cache (explicit cache operation)
     KW_EXEC_SEQ,        // exec_seq (execute sequential)
     KW_EXEC_MULTI,      // exec_multi (execute parallel/threaded)
+    KW_EXEC_SYNC,       // exec_sync (execute parallel synchronized)
     KW_EXEC_LOOP,       // exec_loop (execute in loop)
     KW_EXEC_INTERVAL,   // exec_interval (execute on a recurring timer)
     KW_NO_INTERVAL,     // no_interval (cancel a recurring timer)

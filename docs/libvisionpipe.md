@@ -1,6 +1,6 @@
 # libvisionpipe — Developer Reference
 
-**Version**: 1.4.0 | **Platforms**: Linux · macOS · Windows
+**Version**: 1.15.0 | **Platforms**: Linux · macOS · Windows
 
 libvisionpipe is the C++ client SDK for VisionPipe. It spawns a VisionPipe process as a sidecar, manages its lifecycle, and delivers frames produced by `frame_sink()` items to your application via shared memory — all without copying pixel data through IPC buffers.
 

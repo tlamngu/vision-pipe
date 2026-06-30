@@ -122,6 +122,7 @@ struct Iox2ChannelSessionImpl final : public Iox2ChannelSession {
 
         bool     got    = false;
         uint64_t newSeq = 0;
+        uint64_t newTimestampNs = 0;
 
         while (true) {
             // receive() → bb::Expected<bb::Optional<Sample<…>>, ReceiveError>
@@ -161,6 +162,7 @@ struct Iox2ChannelSessionImpl final : public Iox2ChannelSession {
             cachedType     = meta.type;
             cachedChannels = meta.channels;
             newSeq         = meta.seqNum;
+            newTimestampNs = meta.timestampNs;
             got = true;
         }
 
@@ -168,6 +170,7 @@ struct Iox2ChannelSessionImpl final : public Iox2ChannelSession {
             // Publish new frame into the session-level cache so other
             // threads that drain an empty queue still get a valid mat.
             lastReadSeq.store(newSeq, std::memory_order_release);
+            lastReadTimestampNs.store(newTimestampNs, std::memory_order_release);
             std::lock_guard<std::mutex> lk(lastReadMtx);
             lastReadMat = out.clone();  // own the data (out may be stack-local)
         } else {

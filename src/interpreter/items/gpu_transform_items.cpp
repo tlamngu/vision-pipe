@@ -16,6 +16,7 @@
 
 #include "interpreter/items/gpu_transform_items.h"
 #include "interpreter/cache_manager.h"
+#include "utils/gpu_utils.h"
 #include <iostream>
 #include <algorithm>
 #include <cstdio>
@@ -327,6 +328,16 @@ ExecutionResult GpuTransformItem::execute(const std::vector<RuntimeValue>& args,
     // ===== Fast path: 8U→8U native kernel (no float conversion) =====
     // Eliminates CPU-side 8U↔32F conversion: ~9× less data movement.
     if (haveOCL && inputDepth == CV_8U && outputDepth == CV_8U) {
+        if (src_ch == dst_ch && (src_ch == 3 || src_ch == 4)) {
+            cv::Mat result;
+            if (gpuApplyCCM(ctx.currentMat, result, M)) {
+                if (ctx.verbose) {
+                    std::cout << "[GPU-TRANSFORM] Vectorized CCM 8U: "
+                              << src_ch << "ch " << ctx.currentMat.cols << "x" << ctx.currentMat.rows << std::endl;
+                }
+                return ExecutionResult::ok(result);
+            }
+        }
         cv::ocl::Program prog = getTransformProgram(ctx.verbose);
         if (_programOk) {
             try {
@@ -363,7 +374,7 @@ ExecutionResult GpuTransformItem::execute(const std::vector<RuntimeValue>& args,
                     (size_t)(((cols + 15) / 16) * 16),
                     (size_t)(((rows + 15) / 16) * 16)
                 };
-                bool ok = kernel.run(2, gsz, lsz, /*sync=*/false);
+                bool ok = kernel.run(2, gsz, lsz, /*sync=*/true);
                 if (!ok)
                     throw cv::Exception(cv::Error::StsError,
                         "kernel.run() failed", __func__, __FILE__, __LINE__);
@@ -435,7 +446,7 @@ ExecutionResult GpuTransformItem::execute(const std::vector<RuntimeValue>& args,
                     (size_t)(((rows + 15) / 16) * 16)
                 };
                 // Non-blocking: getMat() below implicitly waits
-                bool ok = kernel.run(2, gsz, lsz, /*sync=*/false);
+                bool ok = kernel.run(2, gsz, lsz, /*sync=*/true);
                 if (!ok)
                     throw cv::Exception(cv::Error::StsError,
                         "kernel.run() failed", __func__, __FILE__, __LINE__);
@@ -687,7 +698,7 @@ ExecutionResult GpuMatrixMulItem::execute(const std::vector<RuntimeValue>& args,
                 };
 
                 // Non-blocking: copyTo below waits for completion
-                bool ok = kernel.run(2, gsz, lsz, /*sync=*/false);
+                bool ok = kernel.run(2, gsz, lsz, /*sync=*/true);
                 if (!ok)
                     throw cv::Exception(cv::Error::StsError,
                         "kernel.run() failed", __func__, __FILE__, __LINE__);

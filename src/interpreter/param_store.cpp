@@ -16,6 +16,9 @@ std::string paramTypeToString(ParamType t) {
         case ParamType::FLOAT:  return "float";
         case ParamType::STRING: return "string";
         case ParamType::BOOL:   return "bool";
+        case ParamType::ARRAY:  return "array";
+        case ParamType::DICT:   return "dict";
+        case ParamType::MAT:    return "mat";
         default:                return "unknown";
     }
 }
@@ -25,6 +28,9 @@ ParamType paramTypeFromString(const std::string& s) {
     if (s == "float" || s == "double")  return ParamType::FLOAT;
     if (s == "string"|| s == "str")     return ParamType::STRING;
     if (s == "bool"  || s == "boolean") return ParamType::BOOL;
+    if (s == "array" || s == "vector")  return ParamType::ARRAY;
+    if (s == "dict"  || s == "mapping") return ParamType::DICT;
+    if (s == "mat"   || s == "matrix")  return ParamType::MAT;
     return ParamType::UNKNOWN;
 }
 
@@ -74,8 +80,12 @@ bool ParamValue::asBool() const {
 std::string ParamValue::toWireString() const {
     if (std::holds_alternative<std::monostate>(storage)) return "null";
     if (std::holds_alternative<std::string>(storage)) {
-        // JSON-escape the string
         const auto& s = std::get<std::string>(storage);
+        // ARRAY/DICT/MAT are stored as raw JSON/YAML strings – emit as-is
+        if (type == ParamType::ARRAY || type == ParamType::DICT || type == ParamType::MAT) {
+            return s;
+        }
+        // JSON-escape regular strings
         std::string out = "\"";
         for (char c : s) {
             if (c == '"')  out += "\\\"";
@@ -120,10 +130,24 @@ ParamValue ParamValue::fromWireString(const std::string& s, ParamType hint) {
         }
         return ParamValue(s);
     }
+    if (hint == ParamType::ARRAY || hint == ParamType::DICT || hint == ParamType::MAT) {
+        std::string raw = s;
+        if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+            raw = raw.substr(1, raw.size() - 2);
+        }
+        return ParamValue(raw, hint);
+    }
 
     // Auto-detect
     if (s == "true")  return ParamValue(true);
     if (s == "false") return ParamValue(false);
+
+    if (s.front() == '[' && s.back() == ']') {
+        return ParamValue(s, ParamType::ARRAY);
+    }
+    if (s.front() == '{' && s.back() == '}') {
+        return ParamValue(s, ParamType::DICT);
+    }
 
     // Try int
     try {

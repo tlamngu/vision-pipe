@@ -68,7 +68,7 @@
       "patterns": [
         {
           "name": "keyword.control.execution.vsp",
-          "match": "\\b(exec_seq|exec_multi|exec_loop|exec_nasync|exec_interval|exec_interval_multi|exec_rt_seq|exec_rt_multi|exec_fork|no_interval)\\b"
+          "match": "\\b(exec_seq|exec_multi|exec_sync|exec_loop|exec_nasync|exec_interval|exec_interval_multi|exec_rt_seq|exec_rt_multi|exec_fork|no_interval)\\b"
         }
       ]
     },

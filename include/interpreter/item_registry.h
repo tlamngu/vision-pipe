@@ -36,12 +36,15 @@ enum class BaseType {
     VECTOR,        // visionpipe::Vector (1D numeric array)
     MATRIX,        // visionpipe::Matrix (2D numeric array)
     ARRAY,
+    DICT,          // DictValue
     CACHE_REF,
     ANY            // Accepts any type
 };
 
 std::string baseTypeToString(BaseType type);
 BaseType stringToBaseType(const std::string& str);
+
+struct DictValue;
 
 /**
  * @brief Represents a runtime value in the interpreter
@@ -55,7 +58,7 @@ struct RuntimeValue {
         bool,
         cv::Mat,
         std::vector<RuntimeValue>,
-        std::shared_ptr<void>  // Used for Vector/Matrix (type-erased storage)
+        std::shared_ptr<void>  // Used for Vector/Matrix/Dict (type-erased storage)
     >;
     
     Value value;
@@ -71,9 +74,10 @@ struct RuntimeValue {
     RuntimeValue(const cv::Mat& v) : value(v), type(BaseType::MAT) {}
     RuntimeValue(std::vector<RuntimeValue> v) : value(std::move(v)), type(BaseType::ARRAY) {}
     
-    // Vector/Matrix constructors (defined in cpp file)
+    // Vector/Matrix/Dict constructors (defined in cpp file)
     static RuntimeValue fromVector(const Vector& v);
     static RuntimeValue fromMatrix(const Matrix& m);
+    static RuntimeValue fromDict(std::shared_ptr<DictValue> d);
     
     // Type checking
     bool isVoid() const { return type == BaseType::VOID; }
@@ -87,6 +91,7 @@ struct RuntimeValue {
     bool isMatrix() const { return type == BaseType::MATRIX; }
     bool isTensor() const { return isVector() || isMatrix() || isMat(); }
     bool isArray() const { return type == BaseType::ARRAY; }
+    bool isDict() const { return type == BaseType::DICT; }
     
     // Value extraction
     int64_t asInt() const;
@@ -96,6 +101,7 @@ struct RuntimeValue {
     bool asBool() const;
     cv::Mat asMat() const;
     const std::vector<RuntimeValue>& asArray() const;
+    std::shared_ptr<DictValue> asDict() const;
     Vector asVector() const;    // Get as Vector
     Matrix asMatrix() const;    // Get as Matrix
     
@@ -153,6 +159,7 @@ struct ExecutionContext {
     bool shouldReturn = false;
     bool frameNotReady = false;             // Set by use(global) when fork-child frame not yet available
     RuntimeValue returnValue;
+    uint64_t syncTimestampNs = 0;           // FrameSync timestamp
     
     void reset() {
         shouldBreak = false;
@@ -160,6 +167,7 @@ struct ExecutionContext {
         shouldReturn = false;
         frameNotReady = false;
         returnValue = RuntimeValue();
+        syncTimestampNs = 0;
     }
 };
 

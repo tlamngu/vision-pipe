@@ -70,6 +70,7 @@ struct Iox2ChannelSession {
     // a second queue drain.  Exposed via iox2FrameGetSeq() so the
     // per-turn dedup in ShmReadItem can avoid calling receive() at all.
     std::atomic<uint64_t> lastReadSeq{0};   ///< seqNum from IceoryxFrameMeta of last received frame
+    std::atomic<uint64_t> lastReadTimestampNs{0}; ///< timestampNs of last received frame
     cv::Mat               lastReadMat;      ///< pixel data of the last received frame
     std::mutex            lastReadMtx;      ///< protects lastReadMat
 

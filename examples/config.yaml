@@ -1,0 +1,19 @@
+# VisionPipe Configuration Example
+camera:
+  device_id: 0
+  width: 640
+  height: 480
+  fps: 30
+
+processing:
+  enable_greyscale: false
+  threshold: 128
+  scale_factor: 1.5
+  window_name: "YAML Configured Output"
+
+filters:
+  - name: "gaussian_blur"
+    kernel_size: 5
+  - name: "canny"
+    threshold1: 50
+    threshold2: 150

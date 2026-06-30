@@ -1,0 +1,108 @@
+# color_correction_3a.vsp
+#
+# A complete VisionPipe scripting example demonstrating:
+#   1. GPU-Accelerated Demosaicing (using Malvar-He-Cutler algorithm on OpenCL)
+#   2. Color Correction Matrix (CCM) using optimized GPU transform kernel
+#   3. Asynchronous 3A Auto-Exposure feedback loop (using adaptive_auto_brightness)
+#
+# Run:
+#   visionpipe run examples/color_correction_3a.vsp
+#
+
+# ── Runtime parameter declarations ────────────────────────────────────────────
+params [
+    device_path:string="/dev/video0",   # Camera source index or device path
+    target_brightness:float=120.0,       # Target average luminance (0-255)
+    deadband:float=3.0,                  # Deadband range to prevent oscillation
+    bayer_pattern:string="auto",         # RGGB, BGGR, GBRG, GRBG, or auto
+    debayer_algo:string="malvar"        # malvar (OpenCL), bilinear, vng, or ea
+]
+
+# ── Setup Pipeline ────────────────────────────────────────────────────────────
+# Runs once before the main loop starts
+pipeline setup
+    # 1. Initialize the camera device and set default properties via V4L2
+    # Width, Height, PixelFormat, FPS, Buffers
+    v4l2_setup(@device_path, 1920, 1080, "SRGGB8", 30, 4)
+    v4l2_prop(@device_path, "exposure", 1000)
+    v4l2_prop(@device_path, "analogue_gain", 128)
+
+    # 2. Window management
+    named_window("Live Color-Corrected Feed", "normal")
+
+    # 3. Initialize CCM matrix in the CacheManager
+    # We initialize it to a 3x3 Identity Matrix as a fallback.
+    # Row 0: R' = 1*R + 0*G + 0*B
+    # Row 1: G' = 0*R + 1*G + 0*B
+    # Row 2: B' = 0*R + 0*G + 1*B
+    #
+    # (Note: For BGR order, the matrix layout maps input BGR channels to output BGR channels)
+    eye(3, "32fc1") -> "CCM"
+
+    # To load a real CCM calibrated under a specific light source (e.g. D65/TL84),
+    # uncomment the line below. The image file must be a floating-point format (like TIFF)
+    # containing the 3x3 or 3x4 transform matrix coefficients:
+    # load_image("calibration/ccm_d65.tiff", "anydepth") -> "CCM"
+    
+    print("[setup] Camera initialized. CCM fallback loaded.")
+end
+
+# ── 3A Auto-Exposure Loop (Runs at interval) ──────────────────────────────────
+# Periodically computes frame brightness and writes adjustments to camera V4L2 controls
+pipeline auto_exposure_loop
+    # Get the latest captured color frame from global cache
+    use(global "raw_color_frame")
+    
+    # Downsample the frame for fast statistical reduction (significant CPU/GPU speedup)
+    resize(480, 270)
+    
+    # Run the multi-axis PID controller.
+    # It evaluates the luminance (median brightness) and updates camera V4L2 properties.
+    # Priority is given to exposure, then analogue gain.
+    adaptive_auto_brightness(@device_path,
+        exposure_prop="exposure",         min_exposure=10,   max_exposure=5000,
+        analog_gain_prop="analogue_gain", min_analog_gain=0, max_analog_gain=255,
+        digital_gain_prop="",             # Disable digital gain axis (skip)
+        target=@target_brightness,
+        brightness_mode="median",
+        deadband=@deadband,
+        kp=0.8, ki=0.01, kd=0.05
+    )
+end
+
+# ── Main Processing Pipeline ──────────────────────────────────────────────────
+# Executed in a loop at camera frame rate
+pipeline main
+    # 1. Capture raw Bayer frame from the camera
+    video_cap(@device_path) -> "raw_bayer"
+    
+    # 2. Demosaic the frame using Malvar-He-Cutler linear interpolation (GPU-accelerated)
+    use("raw_bayer")
+    gpu_debayer(@bayer_pattern, @debayer_algo, "bgr") -> "color_frame"
+    
+    # Cache the color frame globally so that the asynchronous AE thread can consume it
+    use("color_frame")
+    global_cache("raw_color_frame")
+    
+    # 3. Apply the 3x3 or 3x4 Color Correction Matrix (CCM) from the cache.
+    # Runs the optimized native OpenCL color transform kernel on the GPU.
+    use("color_frame")
+    gpu_transform("CCM", "8u")
+    
+    # 4. Display the live color-corrected output
+    imshow("Live Color-Corrected Feed")
+    
+    # Handle window close and ESC / 'q' exit keys
+    key = wait_key(1)
+    if key == 27 # ESC
+        break
+    end
+    if key == 113 # 'q'
+        break
+    end
+end
+
+# ── Execution Directives ──────────────────────────────────────────────────────
+exec_seq setup
+exec_interval auto_exposure_loop 50   # Run AE loop every 50ms (20Hz)
+exec_loop main

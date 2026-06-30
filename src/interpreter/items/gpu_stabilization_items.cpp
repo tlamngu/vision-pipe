@@ -165,10 +165,10 @@ static cv::Mat buildFullAffine(double corrA, double corrX, double corrY,
                                 double scale, double cx, double cy) {
     double cosA = std::cos(corrA);
     double sinA = std::sin(corrA);
-    cv::Mat M = (cv::Mat_<double>(2, 3) <<
+    cv::Mat M = cv::Mat_<double>({2, 3}, {
         cosA, -sinA,  (1.0 - cosA) * cx + sinA * cy + corrX,
         sinA,  cosA, -sinA * cx + (1.0 - cosA) * cy + corrY
-    );
+    });
     if (scale > 1.0 + 1e-4) {
         M.at<double>(0, 0) *= scale;
         M.at<double>(0, 1) *= scale;
@@ -428,7 +428,7 @@ ExecutionResult GpuHorizonLockItem::execute(const std::vector<RuntimeValue>& arg
                     (size_t)(((cols + 15) / 16) * 16),
                     (size_t)(((rows + 15) / 16) * 16)
                 };
-                if (!kernel.run(2, gsz, lsz, false))
+                if (!kernel.run(2, gsz, lsz, true))
                     throw cv::Exception(cv::Error::StsError,
                         "kernel.run() failed", __func__, __FILE__, __LINE__);
 
@@ -682,7 +682,7 @@ ExecutionResult GpuVideoStabilizeItem::execute(const std::vector<RuntimeValue>& 
                     (size_t)(((cols + 15) / 16) * 16),
                     (size_t)(((rows + 15) / 16) * 16)
                 };
-                if (!kernel.run(2, gsz, lsz, false))
+                if (!kernel.run(2, gsz, lsz, true))
                     throw cv::Exception(cv::Error::StsError,
                         "kernel.run() failed", __func__, __FILE__, __LINE__);
 

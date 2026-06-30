@@ -323,15 +323,15 @@ Filter2DItem::Filter2DItem() {
 
 ExecutionResult Filter2DItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
     // For now, use preset kernels - full array support would need more work
-    int ksize = args.size() > 1 ? static_cast<int>(args[1].asNumber()) : 3;
     double delta = args.size() > 2 ? args[2].asNumber() : 0.0;
     int ddepth = args.size() > 3 ? static_cast<int>(args[3].asNumber()) : -1;
     
     // Default sharpening kernel
-    cv::Mat kernel = (cv::Mat_<float>(3,3) << 
+    cv::Mat kernel = cv::Mat_<float>({3, 3}, {
         0, -1, 0,
         -1, 5, -1,
-        0, -1, 0);
+        0, -1, 0
+    });
     
     cv::Mat result;
     cv::filter2D(ctx.currentMat, result, ddepth, kernel, cv::Point(-1,-1), delta);
@@ -359,8 +359,8 @@ SepFilter2DItem::SepFilter2DItem() {
 
 ExecutionResult SepFilter2DItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
     // Default Gaussian-like separable kernel
-    cv::Mat kernelX = (cv::Mat_<float>(1,3) << 1, 2, 1);
-    cv::Mat kernelY = (cv::Mat_<float>(1,3) << 1, 2, 1);
+    cv::Mat kernelX = cv::Mat_<float>({1, 3}, {1, 2, 1});
+    cv::Mat kernelY = cv::Mat_<float>({1, 3}, {1, 2, 1});
     int ddepth = args.size() > 2 ? static_cast<int>(args[2].asNumber()) : -1;
     
     cv::Mat result;

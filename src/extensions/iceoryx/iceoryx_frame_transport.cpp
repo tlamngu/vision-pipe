@@ -45,7 +45,7 @@ bool iox2FrameCreate(const std::string& name, int width, int height, int type) {
 // iox2FrameWrite  (publisher side)
 // ============================================================================
 
-bool iox2FrameWrite(const std::string& name, const cv::Mat& frame) {
+bool iox2FrameWrite(const std::string& name, const cv::Mat& frame, uint64_t timestampNs) {
     if (frame.empty()) return false;
 
     auto* session = iox2ChannelGet(name);
@@ -66,6 +66,13 @@ bool iox2FrameWrite(const std::string& name, const cv::Mat& frame) {
     meta.type     = cont.type();
     meta.channels = cont.channels();
     meta.dataSize = static_cast<uint64_t>(dataBytes);
+    if (timestampNs == 0) {
+        meta.timestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count();
+    } else {
+        meta.timestampNs = timestampNs;
+    }
 
     return session->publish(cont.data, dataBytes, meta);
 }
@@ -103,6 +110,12 @@ uint64_t iox2FrameGetSeq(const std::string& name) {
     auto* session = iox2ChannelGet(name);
     if (!session) return 0;
     return session->lastReadSeq.load(std::memory_order_acquire);
+}
+
+uint64_t iox2FrameGetTimestamp(const std::string& name) {
+    auto* session = iox2ChannelGet(name);
+    if (!session) return 0;
+    return session->lastReadTimestampNs.load(std::memory_order_acquire);
 }
 
 // ============================================================================

@@ -16,6 +16,7 @@ const std::unordered_map<std::string, TokenType> Lexer::_keywords = {
     {"cache", TokenType::KW_CACHE},
     {"exec_seq", TokenType::KW_EXEC_SEQ},
     {"exec_multi", TokenType::KW_EXEC_MULTI},
+    {"exec_sync", TokenType::KW_EXEC_SYNC},
     {"exec_loop", TokenType::KW_EXEC_LOOP},
     {"exec_interval", TokenType::KW_EXEC_INTERVAL},
     {"no_interval", TokenType::KW_NO_INTERVAL},
@@ -102,6 +103,7 @@ std::string Token::typeToString(TokenType type) {
         case TokenType::KW_CACHE: return "CACHE";
         case TokenType::KW_EXEC_SEQ: return "EXEC_SEQ";
         case TokenType::KW_EXEC_MULTI: return "EXEC_MULTI";
+        case TokenType::KW_EXEC_SYNC: return "EXEC_SYNC";
         case TokenType::KW_EXEC_LOOP: return "EXEC_LOOP";
         case TokenType::KW_EXEC_INTERVAL: return "EXEC_INTERVAL";
         case TokenType::KW_NO_INTERVAL: return "NO_INTERVAL";

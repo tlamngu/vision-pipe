@@ -278,15 +278,8 @@ ImDecodeItem::ImDecodeItem() {
     _tags = {"image", "decode", "memory"};
 }
 
-ExecutionResult ImDecodeItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // This requires buffer handling - simplified version
-    int flags = cv::IMREAD_COLOR;
-    if (args.size() > 1) {
-        std::string mode = args[1].asString();
-        if (mode == "grayscale") flags = cv::IMREAD_GRAYSCALE;
-        else if (mode == "unchanged") flags = cv::IMREAD_UNCHANGED;
-    }
-    
+ExecutionResult ImDecodeItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& /*ctx*/) {
+    (void)args;
     // For now, this is a placeholder - actual buffer handling would need 
     // proper RuntimeValue array support
     return ExecutionResult::fail("imdecode requires buffer support - use load_image for files");
@@ -440,7 +433,7 @@ ExecutionResult SetVideoPropItem::execute(const std::vector<RuntimeValue>& args,
         return ExecutionResult::fail("Unknown video property: " + prop);
     }
     
-    bool success = cap->set(propId, value);
+    cap->set(propId, value);
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -476,7 +469,7 @@ ExecutionResult VideoSeekItem::execute(const std::vector<RuntimeValue>& args, Ex
     if (unit == "msec") propId = cv::CAP_PROP_POS_MSEC;
     else if (unit == "ratio") propId = cv::CAP_PROP_POS_AVI_RATIO;
     
-    bool success = cap->set(propId, position);
+    cap->set(propId, position);
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -888,6 +881,7 @@ ExecutionResult SetCameraTriggerItem::execute(const std::vector<RuntimeValue>& a
     std::string triggerMode = args.size() > 1 ? args[1].asString() : "off";
     int triggerDelay = args.size() > 2 ? static_cast<int>(args[2].asNumber()) : 0;
     bool strobeEnabled = args.size() > 3 ? args[3].asBool() : false;
+    (void)strobeEnabled;
     
     auto cap = CameraDeviceManager::forSource(sourceId).getOpenCVCapture(sourceId);
     if (!cap) {

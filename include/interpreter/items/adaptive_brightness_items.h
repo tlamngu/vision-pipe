@@ -73,7 +73,6 @@ public:
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
     bool modifiesMat() const override { return false; }
 
-private:
     // Per-source PID state
     struct PIDState {
         // Current setpoints (floating-point, full precision)
@@ -94,6 +93,7 @@ private:
         bool initialised = false;
     };
 
+private:
     std::map<std::string, PIDState> _states;
 
     // Helpers

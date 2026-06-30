@@ -1,0 +1,296 @@
+# visionpipe-realtime.vsp
+#
+# VisionPipe FrameSync Real-Time Example
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Demonstrates the real-time features introduced in VisionPipe 1.15:
+#
+#   exec_sync[...]         - Parallel, synchronised pipeline execution.
+#                            Both pipelines are guaranteed to run in the
+#                            same logical time step.  The runtime waits for
+#                            ALL branches before proceeding.
+#
+#   frame_sink_rt(name)    - Like frame_sink() but stamps the publication
+#                            time into the frame header.  Python clients
+#                            can read it as  frame.time  (seconds, float).
+#
+#   get_sync_time()        - Returns the shared syncTimestampNs that was
+#                            latched at the top of the exec_sync block.
+#                            Returns 0 when called outside a sync block.
+#
+#   get_time_ns()          - Returns the current system-clock epoch time
+#                            in nanoseconds (uint64 stored as float).
+#
+#   get_time_ms()          - Same as get_time_ns() but in milliseconds.
+#
+#   delay_ms(n)            - Busy-free sleep for n milliseconds.
+#   delay_us(n)            - Busy-free sleep for n microseconds.
+#
+# ── Hardware layout ─────────────────────────────────────────────────────────
+#
+#   Left  camera : /dev/video9   (IMX477 Bayer GRBG, 1640 × 1232 @ 60 fps)
+#   Right camera : /dev/video3   (IMX477 Bayer GRBG, 1640 × 1232 @ 60 fps)
+#
+# ── Process / thread layout ─────────────────────────────────────────────────
+#
+#   Main thread        exec_loop main
+#     ├─ exec_sync [ cap_l , cap_r ]
+#     │    Both pipelines run concurrently and are timed together.
+#     │    Skew and per-pipeline work duration are printed periodically.
+#     ├─ exec_seq  update_stabilisation
+#     ├─ exec_seq  stereo_compose   (compose display frame)
+#     └─ exec_seq  display          (GUI / preview)
+#
+#   Background thread  exec_interval exposure_ctrl  every 100 ms
+#     └─ Adaptive auto-brightness that slaves video3 to video9 exposure.
+#
+# ── Client usage ─────────────────────────────────────────────────────────────
+#
+#   Python (grab with timestamp):
+#
+#       import visionpipe
+#       vp  = visionpipe.VisionPipe()
+#       ses = vp.session("stereo_left")
+#       frame = ses.grab_frame_rt()   # returns VisionPipeFrame (np.ndarray subclass)
+#       print(f"capture time: {frame.time:.6f} s")
+#
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ── Globals ─────────────────────────────────────────────────────────────────
+global movement_matrix    # shared stabilisation transform (averaged L+R)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: setup
+#   Runs ONCE before the main loop.  Configures both cameras.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline setup
+
+    print("───────────────────────────────────────────")
+    print("  VisionPipe FrameSync Real-Time Demo 1.15")
+    print("───────────────────────────────────────────")
+
+    # ── Configure LEFT camera (/dev/video9) ──────────────────────────────
+    v4l2_setup("/dev/video9", 1640, 1232, "SRGGB8", 60, 4)
+    v4l2_prop("/dev/video9", "vertical_flip",  1)
+    v4l2_prop("/dev/video9", "exposure",        800)
+    v4l2_prop("/dev/video9", "analogue_gain",  100)
+    v4l2_prop("/dev/video9", "digital_gain",   512)
+
+    # ── Configure RIGHT camera (/dev/video3) ─────────────────────────────
+    v4l2_setup("/dev/video3", 1640, 1232, "SRGGB8", 60, 4)
+    v4l2_prop("/dev/video3", "vertical_flip",  1)
+    v4l2_prop("/dev/video3", "exposure",        800)
+    v4l2_prop("/dev/video3", "analogue_gain",  100)
+    v4l2_prop("/dev/video3", "digital_gain",   512)
+
+    # Seed the shared stabilisation matrix (identity)
+    movement_matrix = 0
+
+    print("Cameras configured.  Starting FrameSync loop ...")
+    print("  Throughput table printed every 5 s")
+    print("  Press 'q' or ESC to stop")
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: cap_l  (LEFT capture + process -- runs inside exec_sync)
+#
+#   Captures one Bayer frame from the left sensor, debayers it to BGR,
+#   applies stabilisation, then:
+#     1. Writes the processed frame to global_cache so the compose
+#        pipeline can use(global "frame_l") in the next step.
+#     2. Publishes a real-time copy via frame_sink_rt so Python clients
+#        receive the frame together with its capture timestamp.
+#
+#   get_sync_time() returns the nanosecond timestamp that was latched
+#   at the START of the surrounding exec_sync block -- identical for
+#   both cap_l and cap_r.  This lets the client correlate paired frames.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline cap_l
+
+    # ── Capture ──────────────────────────────────────────────────────────
+    video_cap("/dev/video9", "v4l2_native")
+
+    # ── Debayer (GRBG pattern for IMX477) ────────────────────────────────
+    debayer("GRBG")
+
+    # ── Apply shared stabilisation transform ─────────────────────────────
+    stabilization_apply(movement_matrix)
+
+    # ── Publish to global cache (used by stereo_compose in main thread) ──
+    global_cache("frame_l")
+
+    # ── Publish real-time sink (Python: ses.grab_frame_rt()) ─────────────
+    # frame.time on the client side equals syncTimestampNs / 1e9
+    frame_sink_rt("stereo_left")
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: cap_r  (RIGHT capture + process -- runs inside exec_sync)
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline cap_r
+
+    # ── Capture ──────────────────────────────────────────────────────────
+    video_cap("/dev/video3", "v4l2_native")
+
+    # ── Debayer ──────────────────────────────────────────────────────────
+    debayer("GRBG")
+
+    # ── Apply shared stabilisation transform ─────────────────────────────
+    stabilization_apply(movement_matrix)
+
+    # ── Publish to global cache ───────────────────────────────────────────
+    global_cache("frame_r")
+
+    # ── Publish real-time sink ────────────────────────────────────────────
+    frame_sink_rt("stereo_right")
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: update_stabilisation
+#   Called AFTER both captures complete to compute the new movement matrix.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline update_stabilisation
+
+    use(global "frame_l")
+    resize(480, 320)
+    movement_matrix_l = stabilization_calculate("cam_l", 0.8, 0.6)
+
+    use(global "frame_r")
+    resize(480, 320)
+    movement_matrix_r = stabilization_calculate("cam_r", 0.8, 0.6)
+
+    # Average both homographies -> shared correction applied next frame
+    global movement_matrix = matrix_avg(movement_matrix_l, movement_matrix_r)
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: stereo_compose
+#   Scales and stacks the left and right frames side-by-side for display.
+#   Overlays the sync timestamp to verify tight frame coupling.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline stereo_compose
+
+    use(global "frame_l")
+    resize(640, 360)
+    cache("preview_l")
+
+    use(global "frame_r")
+    resize(640, 360)
+    hstack("preview_l")
+
+    fps(true, 10, 30)
+
+    global_cache("stereo_display")
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: display
+#   Renders the composed stereo image in an OpenCV window.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline display
+
+    use(global "stereo_display")
+
+    put_text("VisionPipe 1.15 – FrameSync", 10, 355, "simplex", 0.6, "black", 2)
+    put_text("VisionPipe 1.15 – FrameSync", 10, 355, "simplex", 0.6, "cyan",  1)
+
+    imshow("FrameSync Stereo")
+
+    key = wait_key(1)
+    if key == 113
+        break
+    end
+    if key == 27
+        break
+    end
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: exposure_ctrl  (background, every 100 ms)
+#   Runs adaptive auto-brightness from the right camera and syncs exposure
+#   values to the left sensor so both cameras share the same settings.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline exposure_ctrl
+
+    use(global "frame_r")
+    resize(480, 320)
+    cvt_color("bgr2gray")
+    adaptive_auto_brightness("/dev/video3",
+        exposure_prop="exposure",
+        min_exposure=4,   max_exposure=1703,
+        analog_gain_prop="analogue_gain",
+        min_analog_gain=0, max_analog_gain=232,
+        digital_gain_prop="digital_gain",
+        target=110,
+        brightness_mode="mean",
+        kp=0.9, ki=0.01)
+
+    # Mirror the same settings onto the left camera
+    video_sync("/dev/video3", "/dev/video9")
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: main
+#
+#   Core real-time loop:
+#     1. exec_sync captures both cameras in the same logical time step.
+#        The runtime waits for BOTH pipelines and measures the completion
+#        skew, which is periodically printed in the [FrameSync] table.
+#     2. Update stabilisation homography.
+#     3. Compose stereo preview frame.
+#     4. Display.
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline main
+
+    # ── Synchronised capture (FrameSync) ─────────────────────────────────
+    # Both cap_l and cap_r run concurrently.  exec_sync ensures:
+    #   * The same syncTimestampNs is injected into both worker contexts.
+    #   * frame_sink_rt() on each side stamps that shared timestamp.
+    #   * The [FrameSync] printer reports skew and per-pipeline durations.
+    exec_sync [
+        cap_l,
+        cap_r
+    ]
+
+    # ── Update stabilisation with the freshly captured frames ────────────
+    exec_seq update_stabilisation
+
+    # ── Build & display the stereo preview ───────────────────────────────
+    exec_seq stereo_compose
+    exec_seq display
+
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline: shutdown
+# ═══════════════════════════════════════════════════════════════════════════
+pipeline shutdown
+    video_close()
+    print("FrameSync demo stopped cleanly.")
+end
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Entry points
+# ═══════════════════════════════════════════════════════════════════════════
+
+# 1. One-shot setup
+exec_seq setup
+
+# 2. Start periodic exposure controller (non-blocking background thread)
+exec_interval exposure_ctrl 100
+
+# 3. Start throughput + latency + FrameSync printer (prints every 5 s)
+debug_throughput 5
+debug_latency
+
+# 4. Main real-time loop
+exec_loop main
+
+# 5. Cleanup
+exec_seq shutdown

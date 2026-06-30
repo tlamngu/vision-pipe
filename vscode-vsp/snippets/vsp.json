@@ -32,6 +32,16 @@
     ],
     "description": "Execute multiple pipelines in parallel"
   },
+  "Exec Sync": {
+    "prefix": "execsync",
+    "body": [
+      "exec_sync [",
+      "    ${1:pipeline1},",
+      "    ${2:pipeline2}",
+      "]"
+    ],
+    "description": "Execute multiple pipelines in parallel synchronized together"
+  },
   "Exec Loop": {
     "prefix": "execloop",
     "body": ["exec_loop ${1:main}"],

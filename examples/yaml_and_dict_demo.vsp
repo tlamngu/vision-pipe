@@ -1,0 +1,75 @@
+# yaml_and_dict_demo.vsp - YAML config parsing and dict/array member call syntax example
+#
+# This script demonstrates:
+# 1. Parsing a YAML configuration file via `parse_yaml()`.
+# 2. Accessing nested configuration values via subscripts: `config["camera"]["device_id"]`.
+# 3. Accessing configuration values via property dot-access: `config.processing.window_name`.
+# 4. Mutating configuration values inline: `config.processing.enable_greyscale = true`.
+# 5. Method calls on dictionary values: `.has("key")` and `.get("key", default)`.
+# 6. Passing a Mat explicitly as a parameter to a custom pipeline (Mat-as-parameter).
+
+# Custom pipeline that processes a Mat based on a configuration dictionary
+pipeline process_image(img, cfg)
+    # Get values from config dict using dot-access methods
+    grey = cfg.get("enable_greyscale", false)
+    thresh = cfg.get("threshold", 128)
+    scale = cfg.get("scale_factor", 1.0)
+    
+    if grey
+        cvt_color(code="COLOR_BGR2GRAY")
+    else
+        # Apply Gaussian Blur if we are not converting to grayscale
+        gaussian_blur(ksize=5, sigmaX=1.5)
+    end
+    
+    # Apply Thresholding
+    threshold(thresh=thresh, maxval=255, type="binary")
+    
+    # Re-scale dynamically using mat metadata dict
+    meta = mat_to_dict(ctx.currentMat)
+    h = meta.rows
+    w = meta.cols
+    new_w = w * scale
+    new_h = h * scale
+    resize(width=new_w, height=new_h)
+end
+
+pipeline main
+    # 1. Parse YAML config file
+    config = parse_yaml("examples/config.yaml")
+    
+    # 2. Access resolution and device using subscript syntax
+    device = config["camera"]["device_id"]
+    width = config["camera"]["width"]
+    height = config["camera"]["height"]
+    
+    # 3. Access window name using property dot-access syntax
+    win_name = config.processing.window_name
+    
+    print("YAML config parsed successfully:")
+    print("Camera device: " + device)
+    print("Resolution: " + width + "x" + height)
+    print("Window name: " + win_name)
+    
+    # 4. Check key availability using the member call .has()
+    if config.processing.has("enable_greyscale")
+        # Dot-assignment to update value dynamically
+        config.processing.enable_greyscale = false
+        print("Updated enable_greyscale dynamically to false")
+    end
+    
+    # 5. Capture camera stream
+    video_cap(device)
+    
+    # 6. Call custom pipeline passing the current Mat and the processing config dict.
+    # This demonstrates the Mat-as-parameter feature.
+    process_image(ctx.currentMat, config.processing)
+    
+    # 7. Display result in the configured window
+    imshow(win_name)
+    
+    # 8. Check for exit key
+    wait_key(30)
+end
+
+exec_loop main

@@ -178,7 +178,7 @@ void FrameShmProducer::close() {
 
 // --- Platform-independent writeFrame ---
 
-void FrameShmProducer::writeFrame(const uint8_t* data, int rows, int cols, int type, int step) {
+void FrameShmProducer::writeFrame(const uint8_t* data, int rows, int cols, int type, int step, uint64_t timestampNs) {
     if (!_mapped) return;
 
     auto* hdr = reinterpret_cast<FrameShmHeader*>(_mapped);
@@ -207,6 +207,13 @@ void FrameShmProducer::writeFrame(const uint8_t* data, int rows, int cols, int t
     hdr->type = type;
     hdr->step = step;
     hdr->dataSize = dataSize;
+    if (timestampNs == 0) {
+        hdr->timestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count();
+    } else {
+        hdr->timestampNs = timestampNs;
+    }
 
     // Release writer lock and increment sequence
     hdr->writerLock.store(0, std::memory_order_release);
@@ -350,7 +357,7 @@ bool FrameShmConsumer::isProducerAlive() const {
 // --- Platform-independent read methods ---
 
 bool FrameShmConsumer::readFrame(int& rows, int& cols, int& type, int& step,
-                                  const uint8_t*& data, uint64_t& seq) {
+                                  const uint8_t*& data, uint64_t& seq, uint64_t& timestampNs) {
     if (!_mapped) return false;
 
     auto* hdr = reinterpret_cast<const FrameShmHeader*>(_mapped);
@@ -372,6 +379,7 @@ bool FrameShmConsumer::readFrame(int& rows, int& cols, int& type, int& step,
     type = hdr->type;
     step = hdr->step;
     seq = curSeq;
+    timestampNs = hdr->timestampNs;
     data = reinterpret_cast<const uint8_t*>(_mapped) + sizeof(FrameShmHeader);
 
     _lastSeq = curSeq;

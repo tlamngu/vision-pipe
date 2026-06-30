@@ -124,7 +124,7 @@ ExecutionResult FrameSinkItem::execute(const std::vector<RuntimeValue>& args, Ex
                    ? ctx.currentMat
                    : ctx.currentMat.clone();
 
-    if (!visionpipe::iox2_transport::iox2FrameWrite(channelName, cont)) {
+    if (!visionpipe::iox2_transport::iox2FrameWrite(channelName, cont, ctx.syncTimestampNs)) {
         return ExecutionResult::fail(
             "frame_sink: iceoryx2 write failed for '" + sinkName + "'");
     }
@@ -149,11 +149,72 @@ ExecutionResult FrameSinkItem::execute(const std::vector<RuntimeValue>& args, Ex
         continuous.rows,
         continuous.cols,
         continuous.type(),
-        static_cast<int>(continuous.step[0])
+        static_cast<int>(continuous.step[0]),
+        ctx.syncTimestampNs
     );
 #endif // VISIONPIPE_IPC_USE_ICEORYX2
 
     // Pass-through: frame_sink does not modify the current mat
+    return ExecutionResult::ok(ctx.currentMat);
+}
+
+// ============================================================================
+// FrameSinkRtItem
+// ============================================================================
+
+FrameSinkRtItem::FrameSinkRtItem() {
+    _functionName = "frame_sink_rt";
+    _description = "Publishes the current frame to a named shared-memory sink with a publication timestamp (real-time capable)";
+    _category = "io";
+    _params = {
+        ParamDef::required("name", BaseType::STRING, "Sink name identifier")
+    };
+    _example = R"(frame_sink_rt("output"))";
+    _returnType = "mat";
+    _tags = {"sink", "ipc", "shared_memory", "libvisionpipe", "realtime"};
+}
+
+ExecutionResult FrameSinkRtItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    if (ctx.currentMat.empty()) {
+        return ExecutionResult::fail("frame_sink_rt: no frame available (currentMat is empty)");
+    }
+
+    std::string sinkName = args[0].asString();
+
+#ifdef VISIONPIPE_IPC_USE_ICEORYX2
+    std::string channelName = buildIox2ChannelName(iox2SessionId(), sinkName);
+    cv::Mat cont = ctx.currentMat.isContinuous()
+                   ? ctx.currentMat
+                   : ctx.currentMat.clone();
+
+    if (!visionpipe::iox2_transport::iox2FrameWrite(channelName, cont, ctx.syncTimestampNs)) {
+        return ExecutionResult::fail(
+            "frame_sink_rt: iceoryx2 write failed for '" + sinkName + "'");
+    }
+#else
+    auto producer = FrameSinkRegistry::instance().getProducer(sinkName);
+    if (!producer) {
+        return ExecutionResult::fail(
+            "frame_sink_rt: failed to create producer for '" + sinkName + "'");
+    }
+
+    cv::Mat continuous;
+    if (ctx.currentMat.isContinuous()) {
+        continuous = ctx.currentMat;
+    } else {
+        continuous = ctx.currentMat.clone();
+    }
+
+    producer->writeFrame(
+        continuous.data,
+        continuous.rows,
+        continuous.cols,
+        continuous.type(),
+        static_cast<int>(continuous.step[0]),
+        ctx.syncTimestampNs
+    );
+#endif
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -189,6 +250,7 @@ ExecutionResult FrameSinkCloseItem::execute(const std::vector<RuntimeValue>& arg
 
 void registerFrameSinkItems(ItemRegistry& registry) {
     registry.add<FrameSinkItem>();
+    registry.add<FrameSinkRtItem>();
     registry.add<FrameSinkCloseItem>();
 }
 

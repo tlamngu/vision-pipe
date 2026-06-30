@@ -412,10 +412,10 @@ ExecutionResult VideoStabilizeItem::execute(const std::vector<RuntimeValue>& arg
 
     // Full affine: rotate around centre + translate
     // M = R * (p - centre) + centre + t
-    cv::Mat M = (cv::Mat_<double>(2, 3) <<
+    cv::Mat M = cv::Mat_<double>({2, 3}, {
         cosA, -sinA,  (1.0 - cosA) * centre.x + sinA * centre.y + corrX,
         sinA,  cosA, -sinA * centre.x + (1.0 - cosA) * centre.y + corrY
-    );
+    });
 
     double scale = 1.0;
     if (crop) {
@@ -502,10 +502,10 @@ cv::Mat StereoStabilizeItem::buildCorrectionMatrix(double corrA, double corrX, d
     const double sinA = std::sin(corrA);
 
     // Full affine: rotate around centre + translate
-    cv::Mat M = (cv::Mat_<double>(2, 3) <<
+    cv::Mat M = cv::Mat_<double>({2, 3}, {
         cosA, -sinA,  (1.0 - cosA) * centre.x + sinA * centre.y + corrX,
         sinA,  cosA, -sinA * centre.x + (1.0 - cosA) * centre.y + corrY
-    );
+    });
 
     if (crop) {
         double absA  = std::abs(corrA);
@@ -806,11 +806,11 @@ ExecutionResult VideoStabilizeCalculateItem::execute(const std::vector<RuntimeVa
     auto identityMat = [&]() {
         const double W = ctx.currentMat.empty() ? 0.0 : static_cast<double>(ctx.currentMat.cols);
         const double H = ctx.currentMat.empty() ? 0.0 : static_cast<double>(ctx.currentMat.rows);
-        cv::Mat M = (cv::Mat_<double>(3, 3) <<
+        cv::Mat M = cv::Mat_<double>({3, 3}, {
             1.0, 0.0, 0.0,
             0.0, 1.0, 0.0,
             W,   H,   0.0
-        );
+        });
         return M;
     };
 
@@ -943,11 +943,11 @@ ExecutionResult VideoStabilizeCalculateItem::execute(const std::vector<RuntimeVa
     const double src_W = static_cast<double>(ctx.currentMat.cols);
     const double src_H = static_cast<double>(ctx.currentMat.rows);
 
-    cv::Mat M = (cv::Mat_<double>(3, 3) <<
+    cv::Mat M = cv::Mat_<double>({3, 3}, {
         cosA, -sinA,  corrX,
         sinA,  cosA,  corrY,
         src_W, src_H, 0.0
-    );
+    });
 
     // Frame passes through; correction matrix is the scalar return value.
     return ExecutionResult::okWithMat(ctx.currentMat, RuntimeValue(M));
@@ -1028,10 +1028,10 @@ ExecutionResult VideoStabilizeApplyItem::execute(const std::vector<RuntimeValue>
     // Rotation is applied about the target frame's centre; scaled translation added on top.
     cv::Point2f  centre(tgt_W * 0.5f, tgt_H * 0.5f);
 
-    cv::Mat Mout = (cv::Mat_<double>(2, 3) <<
+    cv::Mat Mout = cv::Mat_<double>({2, 3}, {
         cosA, -sinA,  (1.0 - cosA) * centre.x + sinA * centre.y + corrX,
         sinA,  cosA, -sinA * centre.x + (1.0 - cosA) * centre.y + corrY
-    );
+    });
 
     if (crop) {
         double absA  = std::abs(corrA);

@@ -60,6 +60,9 @@ enum class ParamType {
     FLOAT,
     STRING,
     BOOL,
+    ARRAY,
+    DICT,
+    MAT,
     UNKNOWN
 };
 
@@ -83,6 +86,7 @@ struct ParamValue {
     explicit ParamValue(const std::string& v) : storage(v),             type(ParamType::STRING) {}
     explicit ParamValue(std::string&& v)    : storage(std::move(v)),    type(ParamType::STRING) {}
     explicit ParamValue(bool v)             : storage(v),               type(ParamType::BOOL)   {}
+    ParamValue(const std::string& v, ParamType t) : storage(v),         type(t)                 {}
 
     bool        isNull()   const { return std::holds_alternative<std::monostate>(storage); }
     bool        isInt()    const { return type == ParamType::INT;    }

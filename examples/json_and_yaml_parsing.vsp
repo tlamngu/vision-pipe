@@ -1,0 +1,105 @@
+# json_and_yaml_parsing.vsp
+# Demonstrates the full YAML and JSON parsing capabilities of VisionPipe.
+#
+# Covers:
+#   - parse_yaml()        : load YAML file → dict
+#   - parse_yaml_str()    : parse multi-line YAML string → dict
+#   - parse_json()        : load JSON file → dict/array
+#   - parse_json_str()    : parse JSON string → dict/array
+#   - yaml_dump()         : serialize dict back to YAML string
+#   - json_dump()         : serialize dict to compact JSON string
+#   - Nested arrays and dicts from YAML flow sequences
+#   - Dict subscript access, dot access, .available(), .size()
+#   - Array subscript access, .size()
+
+# ---------------------------------------------------------------------------
+# 1. Multi-line YAML string parsing
+# ---------------------------------------------------------------------------
+yaml_text = "
+threshold: 128
+label: calibration
+camera:
+  id: 0
+  fps: 30
+  resolution: [1280, 720]
+lut: [0, 64, 128, 192, 255]
+K_l:
+  - [800, 0, 320]
+  - [0, 800, 240]
+  - [0, 0, 1]
+flags:
+  enabled: true
+  debug: false
+  mode: auto
+"
+
+config = parse_yaml_str(yaml_text)
+
+log("threshold =", config["threshold"])          # 128
+log("label     =", config.label)                 # calibration (dot access)
+log("fps       =", config["camera"]["fps"])       # 30
+log("lut size  =", config["lut"].size())          # 5
+log("lut[2]    =", config["lut"][2])              # 128
+log("K_l[0][0] =", config["K_l"][0][0])          # 800
+log("K_l[1][1] =", config["K_l"][1][1])          # 800
+log("enabled   =", config["flags"]["enabled"])   # true
+log("mode      =", config.flags.mode)            # auto
+
+# Available check
+if config.available("label")
+    log("label is present:", config.label)
+end
+
+# Iterate all top-level keys
+keys = dict_keys(config)
+log("Top-level keys:")
+i = 0
+while i < keys.size()
+    log("  ", keys[i])
+    i = i + 1
+end
+
+# ---------------------------------------------------------------------------
+# 2. JSON string parsing
+# ---------------------------------------------------------------------------
+json_text = "{\"name\": \"stereo_calib\", \"version\": 2, \"cameras\": [{\"id\": 0, \"fx\": 800.0}, {\"id\": 1, \"fx\": 802.5}], \"enabled\": true, \"offset\": null}"
+
+jdata = parse_json_str(json_text)
+
+log("name    =", jdata["name"])                         # stereo_calib
+log("version =", jdata["version"])                      # 2
+log("cam0 fx =", jdata["cameras"][0]["fx"])             # 800.0
+log("cam1 fx =", jdata["cameras"][1]["fx"])             # 802.5
+log("enabled =", jdata["enabled"])                      # true
+log("offset  =", jdata.available("offset"))             # true (key exists, value is null/void)
+
+# ---------------------------------------------------------------------------
+# 3. Build a mat from YAML calibration matrix
+# ---------------------------------------------------------------------------
+K_data = config["K_l"]
+rows = K_data.size()
+cols = K_data[0].size()
+log("K matrix dimensions:", rows, "x", cols)
+
+K = mat_create(rows, cols, "float64", K_data)
+log("Created K matrix:", mat_width(K), "x", mat_height(K))
+
+# ---------------------------------------------------------------------------
+# 4. JSON from file (commented out — requires an actual file)
+# ---------------------------------------------------------------------------
+# data = parse_json("data.json")
+# log(data["some_key"])
+
+# ---------------------------------------------------------------------------
+# 5. Serialize back to YAML / JSON
+# ---------------------------------------------------------------------------
+result = dict_new()
+result["source"] = "json_and_yaml_parsing.vsp"
+result["threshold"] = config["threshold"]
+result["lut"] = config["lut"]
+
+log("YAML dump:")
+log(yaml_dump(result))
+
+log("JSON dump:")
+log(json_dump(result))
