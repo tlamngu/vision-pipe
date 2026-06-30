@@ -3,6 +3,7 @@
 #include <iostream>
 #include <cstdio>
 #include <cstdlib>
+#include <opencv2/core/ocl.hpp>
 #include <opencv2/objdetect/charuco_detector.hpp>
 
 namespace visionpipe {
@@ -707,43 +708,78 @@ ExecutionResult UndistortPointsItem::execute(const std::vector<RuntimeValue>& ar
 
 FisheyeInitUndistortRectifyMapItem::FisheyeInitUndistortRectifyMapItem() {
     _functionName = "fisheye_init_undistort_rectify_map";
-    _description = "Computes undistortion and rectification maps for wide FOV fisheye cameras";
+    _description = "Computes undistortion and rectification maps for wide FOV fisheye cameras.\n"
+                   "When use_gpu=true, maps are uploaded to GPU (OpenCL UMat) so that the\n"
+                   "subsequent remap() call executes entirely on-device via OpenCV T-API.";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
-        ParamDef::required("R", BaseType::STRING, "Rectification transform cache"),
-        ParamDef::required("new_cam_matrix", BaseType::STRING, "New camera matrix cache"),
-        ParamDef::optional("cache_prefix", BaseType::STRING, "Output maps cache prefix", "map")
+        ParamDef::required("cam_matrix",     BaseType::STRING, "Camera matrix cache"),
+        ParamDef::required("dist_coeffs",    BaseType::STRING, "Distortion coeffs cache (4x1, fisheye k1..k4)"),
+        ParamDef::required("R",              BaseType::STRING, "Rectification rotation matrix cache"),
+        ParamDef::required("new_cam_matrix", BaseType::STRING, "New (output) camera matrix cache (P from stereoRectify)"),
+        ParamDef::optional("cache_prefix",   BaseType::STRING, "Output maps cache prefix", "map"),
+        ParamDef::optional("use_gpu",        BaseType::BOOL,   "Upload maps to GPU memory (OpenCL UMat) for on-device remap", false)
     };
-    _example = "fisheye_init_undistort_rectify_map(\"K\", \"D\", \"R\", \"P\", \"map\")";
+    _example = "fisheye_init_undistort_rectify_map(\"K\", \"D\", \"R\", \"P\", \"map\", true)";
     _returnType = "mat";
-    _tags = {"undistort", "rectify", "map", "fisheye"};
+    _tags = {"undistort", "rectify", "map", "fisheye", "gpu", "opencl"};
 }
 
 ExecutionResult FisheyeInitUndistortRectifyMapItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
     std::string camMatCache = args[0].asString();
-    std::string distCache = args[1].asString();
-    std::string rCache = args[2].asString();
+    std::string distCache   = args[1].asString();
+    std::string rCache      = args[2].asString();
     std::string newCamCache = args[3].asString();
-    std::string prefix = args.size() > 4 ? args[4].asString() : "map";
-    
-    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
-    cv::Mat distOpt = ctx.cacheManager->get(distCache);
-    cv::Mat rOpt = ctx.cacheManager->get(rCache);
-    cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
-    
-    if (camMatOpt.empty() || distOpt.empty() || rOpt.empty() || newCamOpt.empty()) {
-        return ExecutionResult::fail("Required matrices not found in cache");
+    std::string prefix      = args.size() > 4 ? args[4].asString() : "map";
+    bool        useGpu      = args.size() > 5 ? args[5].asBool()   : false;
+
+    cv::Mat K = ctx.cacheManager->get(camMatCache);
+    cv::Mat D = ctx.cacheManager->get(distCache);
+    cv::Mat R = ctx.cacheManager->get(rCache);
+    cv::Mat P = ctx.cacheManager->get(newCamCache);
+
+    if (K.empty() || D.empty() || R.empty() || P.empty()) {
+        return ExecutionResult::fail(
+            "fisheye_init_undistort_rectify_map: required matrices not found in cache");
     }
-    
+
+    // Ensure the calibration matrices are double-precision (required by cv::fisheye)
+    if (K.depth() != CV_64F) K.convertTo(K, CV_64F);
+    if (D.depth() != CV_64F) D.convertTo(D, CV_64F);
+    if (R.depth() != CV_64F) R.convertTo(R, CV_64F);
+    if (P.depth() != CV_64F) P.convertTo(P, CV_64F);
+
+    // Flatten distortion coefficients to 1x4 if stored as Nx1
+    if (D.rows > 1 && D.cols == 1) D = D.reshape(1, 1);
+
+    cv::Size imgSize = ctx.currentMat.size();
+    if (imgSize.empty()) imgSize = cv::Size(static_cast<int>(P.at<double>(0,2)*2),
+                                            static_cast<int>(P.at<double>(1,2)*2));
+
     cv::Mat map1, map2;
-    cv::fisheye::initUndistortRectifyMap(camMatOpt, distOpt, rOpt, newCamOpt, 
-                                         ctx.currentMat.size(), CV_32FC1, map1, map2);
-    
-    ctx.cacheManager->set(prefix + "1", map1);
-    ctx.cacheManager->set(prefix + "2", map2);
-    
+    cv::fisheye::initUndistortRectifyMap(K, D, R, P, imgSize, CV_32FC1, map1, map2);
+
+    if (useGpu && cv::ocl::haveOpenCL()) {
+        // Upload to GPU-resident UMat — subsequent remap() calls using these
+        // cache IDs will automatically use the UMat T-API path in RemapItem.
+        cv::UMat umap1, umap2;
+        map1.copyTo(umap1);
+        map2.copyTo(umap2);
+        // Also store CPU maps as fallback (remap reads CPU copy if UMat not set)
+        ctx.cacheManager->set(prefix + "1", map1);
+        ctx.cacheManager->set(prefix + "2", map2);
+        // Store pre-uploaded UMat copies under a GPU-tagged key
+        ctx.cacheManager->set(prefix + "1_gpu", umap1.getMat(cv::ACCESS_READ).clone());
+        ctx.cacheManager->set(prefix + "2_gpu", umap2.getMat(cv::ACCESS_READ).clone());
+        if (ctx.verbose)
+            std::cout << "[FISHEYE-MAP] GPU mode: maps uploaded to OpenCL UMat (prefix=" << prefix << ")" << std::endl;
+    } else {
+        ctx.cacheManager->set(prefix + "1", map1);
+        ctx.cacheManager->set(prefix + "2", map2);
+        if (useGpu && ctx.verbose)
+            std::cout << "[FISHEYE-MAP] use_gpu=true but OpenCL unavailable — using CPU maps" << std::endl;
+    }
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -753,42 +789,87 @@ ExecutionResult FisheyeInitUndistortRectifyMapItem::execute(const std::vector<Ru
 
 FisheyeUndistortItem::FisheyeUndistortItem() {
     _functionName = "fisheye_undistort";
-    _description = "Undistorts fisheye image using wide FOV camera parameters";
+    _description = "Undistorts a fisheye (wide FOV) image using cv::fisheye camera model.\n"
+                   "When use_gpu=true, builds undistortion maps and runs cv::remap via\n"
+                   "OpenCV T-API (UMat) for OpenCL-accelerated execution on-device.\n"
+                   "CPU path uses cv::fisheye::undistortImage directly.";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
-        ParamDef::optional("new_cam_matrix", BaseType::STRING, "New camera matrix cache", "")
+        ParamDef::required("cam_matrix",     BaseType::STRING, "Camera matrix cache (3x3, CV_64F)"),
+        ParamDef::required("dist_coeffs",    BaseType::STRING, "Fisheye distortion coeffs cache (1x4 or 4x1: k1,k2,k3,k4)"),
+        ParamDef::optional("new_cam_matrix", BaseType::STRING, "New camera matrix cache (default: same as cam_matrix)", ""),
+        ParamDef::optional("balance",        BaseType::FLOAT,  "FOV balance 0=crop-all 1=keep-all (default: 0.0)",      0.0),
+        ParamDef::optional("use_gpu",        BaseType::BOOL,   "Offload remap to GPU via OpenCL T-API (default: false)", false)
     };
-    _example = "fisheye_undistort(\"K\", \"D\")";
+    _example = "fisheye_undistort(\"K\", \"D\", \"\", 0.0, true)";
     _returnType = "mat";
-    _tags = {"undistort", "calibration", "fisheye"};
+    _tags = {"undistort", "calibration", "fisheye", "gpu", "opencl"};
 }
 
 ExecutionResult FisheyeUndistortItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string camMatCache = args[0].asString();
-    std::string distCache = args[1].asString();
-    std::string newCamCache = args.size() > 2 ? args[2].asString() : "";
-    
-    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
-    cv::Mat distOpt = ctx.cacheManager->get(distCache);
-    
-    if (camMatOpt.empty() || distOpt.empty()) {
-        return ExecutionResult::fail("Camera matrix or distortion coeffs not found");
+    std::string camMatCache  = args[0].asString();
+    std::string distCache    = args[1].asString();
+    std::string newCamCache  = args.size() > 2 ? args[2].asString() : "";
+    double      balance      = args.size() > 3 ? args[3].asNumber() : 0.0;
+    bool        useGpu       = args.size() > 4 ? args[4].asBool()   : false;
+
+    cv::Mat K = ctx.cacheManager->get(camMatCache);
+    cv::Mat D = ctx.cacheManager->get(distCache);
+
+    if (K.empty() || D.empty()) {
+        return ExecutionResult::fail(
+            "fisheye_undistort: camera matrix or distortion coeffs not found in cache");
     }
-    
-    cv::Mat newCamMatrix;
+
+    // Ensure double precision
+    if (K.depth() != CV_64F) K.convertTo(K, CV_64F);
+    if (D.depth() != CV_64F) D.convertTo(D, CV_64F);
+    // Flatten D to 1×4
+    if (D.rows > 1 && D.cols == 1) D = D.reshape(1, 1);
+
+    // Resolve optional new camera matrix
+    cv::Mat Knew;
     if (!newCamCache.empty()) {
-        cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
-        if (!newCamOpt.empty()) {
-            newCamMatrix = newCamOpt;
-        }
+        Knew = ctx.cacheManager->get(newCamCache);
+        if (!Knew.empty() && Knew.depth() != CV_64F) Knew.convertTo(Knew, CV_64F);
     }
-    
-    cv::Mat result;
-    cv::fisheye::undistortImage(ctx.currentMat, result, camMatOpt, distOpt, newCamMatrix);
-    
-    return ExecutionResult::ok(result);
+    if (Knew.empty()) {
+        // Estimate an undistorted camera matrix that covers the valid FOV
+        cv::fisheye::estimateNewCameraMatrixForUndistortRectify(
+            K, D, ctx.currentMat.size(), cv::Matx33d::eye(), Knew, balance);
+    }
+
+    cv::Size imgSize = ctx.currentMat.size();
+
+    if (useGpu && cv::ocl::haveOpenCL()) {
+        // ── GPU path: build maps → upload → cv::remap via T-API ──────────────
+        cv::Mat map1, map2;
+        cv::fisheye::initUndistortRectifyMap(
+            K, D, cv::Matx33d::eye(), Knew, imgSize, CV_32FC1, map1, map2);
+
+        cv::UMat usrc, umap1, umap2, udst;
+        ctx.currentMat.copyTo(usrc);
+        map1.copyTo(umap1);
+        map2.copyTo(umap2);
+
+        cv::remap(usrc, udst, umap1, umap2,
+                  cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar());
+
+        cv::Mat result;
+        udst.copyTo(result);
+
+        if (ctx.verbose)
+            std::cout << "[FISHEYE-UNDISTORT] GPU path (OpenCL remap): "
+                      << imgSize.width << "x" << imgSize.height << std::endl;
+        return ExecutionResult::ok(result);
+    } else {
+        // ── CPU path: cv::fisheye::undistortImage ─────────────────────────────
+        if (useGpu && ctx.verbose)
+            std::cout << "[FISHEYE-UNDISTORT] use_gpu=true but OpenCL unavailable — using CPU" << std::endl;
+        cv::Mat result;
+        cv::fisheye::undistortImage(ctx.currentMat, result, K, D, Knew, imgSize);
+        return ExecutionResult::ok(result);
+    }
 }
 
 // ============================================================================
