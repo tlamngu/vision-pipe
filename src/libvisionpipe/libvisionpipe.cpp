@@ -994,6 +994,34 @@ bool Session::sendParamCommand(const std::string& cmd, std::string& response, in
     return !response.empty();
 }
 
+static std::string parseQuotedJsonString(const std::string& str, std::size_t& pos) {
+    std::string res;
+    if (pos < str.size() && str[pos] == '"') {
+        ++pos;
+        while (pos < str.size()) {
+            if (str[pos] == '\\' && pos + 1 < str.size()) {
+                char next = str[pos + 1];
+                switch (next) {
+                    case 'n': res += '\n'; break;
+                    case 'r': res += '\r'; break;
+                    case 't': res += '\t'; break;
+                    case '\\': res += '\\'; break;
+                    case '"': res += '"'; break;
+                    case '\'': res += '\''; break;
+                    default: res += '\\'; res += next; break;
+                }
+                pos += 2;
+            } else if (str[pos] == '"') {
+                ++pos; // consume closing quote
+                break;
+            } else {
+                res += str[pos++];
+            }
+        }
+    }
+    return res;
+}
+
 bool Session::setParam(const std::string& name, const std::string& value) {
     std::string resp;
     return sendParamCommand("SET " + name + " " + value, resp);
@@ -1011,8 +1039,7 @@ bool Session::getParam(const std::string& name, std::string& outValue) {
     // value is either a quoted string or a bare token
     std::string raw;
     if (pos < resp.size() && resp[pos] == '"') {
-        ++pos;
-        while (pos < resp.size() && resp[pos] != '"') raw += resp[pos++];
+        raw = parseQuotedJsonString(resp, pos);
     } else {
         while (pos < resp.size() && resp[pos] != '}' && resp[pos] != ',') raw += resp[pos++];
         // trim trailing whitespace
@@ -1039,10 +1066,7 @@ std::map<std::string, std::string> Session::listParams() {
         if (pos >= resp.size() || resp[pos] == '}') break;
         // parse key
         if (resp[pos] != '"') { ++pos; continue; }
-        ++pos;
-        std::string key;
-        while (pos < resp.size() && resp[pos] != '"') key += resp[pos++];
-        if (pos < resp.size()) ++pos; // skip closing "
+        std::string key = parseQuotedJsonString(resp, pos);
         // skip :
         while (pos < resp.size() && (resp[pos] == ' ' || resp[pos] == ':')) ++pos;
         // parse value (just the "value" field from inner object or bare token)
@@ -1053,10 +1077,9 @@ std::map<std::string, std::string> Session::listParams() {
             std::string val;
             if (vPos != std::string::npos) {
                 vPos += 8;
-                while (vPos < resp.size() && resp[vPos] == ' ') ++vPos;
+                while (vPos < resp.size() && vPos < resp.size() && resp[vPos] == ' ') ++vPos;
                 if (vPos < resp.size() && resp[vPos] == '"') {
-                    ++vPos;
-                    while (vPos < resp.size() && resp[vPos] != '"') val += resp[vPos++];
+                    val = parseQuotedJsonString(resp, vPos);
                 } else {
                     while (vPos < resp.size() && resp[vPos] != ',' && resp[vPos] != '}')
                         val += resp[vPos++];
@@ -1074,10 +1097,8 @@ std::map<std::string, std::string> Session::listParams() {
             }
         } else {
             std::string val;
-            if (resp[pos] == '"') {
-                ++pos;
-                while (pos < resp.size() && resp[pos] != '"') val += resp[pos++];
-                if (pos < resp.size()) ++pos;
+            if (pos < resp.size() && resp[pos] == '"') {
+                val = parseQuotedJsonString(resp, pos);
             } else {
                 while (pos < resp.size() && resp[pos] != ',' && resp[pos] != '}') val += resp[pos++];
                 while (!val.empty() && val.back() == ' ') val.pop_back();

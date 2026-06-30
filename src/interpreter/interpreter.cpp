@@ -139,10 +139,12 @@ void Interpreter::execute(std::shared_ptr<Program> program) {
     }
     
     // Create and start the throughput table for the root execution.
-    if ((_config.throughputMode || _config.latencyMode) && !_throughputTable) {
+    if ((_config.throughputMode || _config.latencyMode || _config.cliMode) && !_throughputTable) {
         _throughputTable = std::make_shared<ThroughputTable>();
         _throughputTable->latencyMode = _config.latencyMode;
-        _throughputTable->startPrinter(_config.throughputPrintIntervalSec);
+        if (_config.throughputMode || _config.latencyMode) {
+            _throughputTable->startPrinter(_config.throughputPrintIntervalSec);
+        }
     }
 
     _loadedPrograms.push_back(program);
@@ -2972,6 +2974,7 @@ void Interpreter::ThroughputTable::stopPrinter() {
 
 void Interpreter::ThroughputTable::startPrinter(double intervalSec) {
     stop.store(false);
+    lastSnapshotTime = std::chrono::steady_clock::now();
     printerThread = std::thread([this, intervalSec]() {
         using namespace std::chrono;
         using clock = steady_clock;
@@ -2999,216 +3002,233 @@ void Interpreter::ThroughputTable::startPrinter(double intervalSec) {
             double elapsedSec = duration<double>(now - lastPrint).count();
             lastPrint         = now;
 
-            struct Row {
-                std::string name;
-                uint64_t total, windowCalls;
-                double avgMs, minMs, maxMs, cps;
-                uint64_t latBuckets[8];  // histogram for percentile computation
-            };
-            std::vector<Row> rows;
-
-            {
-                std::unique_lock<std::mutex> lk(mutex);
-                for (auto& [pname, entry] : entries) {
-                    uint64_t total = entry->callCount.load(std::memory_order_relaxed);
-                    uint64_t ns    = entry->totalNs.load(std::memory_order_relaxed);
-                    uint64_t minNs = entry->minNs.load(std::memory_order_relaxed);
-                    uint64_t maxNs = entry->maxNs.load(std::memory_order_relaxed);
-
-                    uint64_t win     = total - entry->snapCount;
-                    entry->snapCount = total;
-
-                    double avgMs = (total > 0) ? (static_cast<double>(ns) / 1e6 / total) : 0.0;
-                    double cps   = (elapsedSec > 0) ? (static_cast<double>(win) / elapsedSec) : 0.0;
-                    double minMs = (minNs == UINT64_MAX) ? 0.0 : (static_cast<double>(minNs) / 1e6);
-                    double maxMs = static_cast<double>(maxNs) / 1e6;
-
-                    Row r;
-                    r.name        = pname;
-                    r.total       = total;
-                    r.windowCalls = win;
-                    r.avgMs       = avgMs;
-                    r.minMs       = minMs;
-                    r.maxMs       = maxMs;
-                    r.cps         = cps;
-                    for (int b = 0; b < 8; b++)
-                        r.latBuckets[b] = entry->latBuckets[b].load(
-                            std::memory_order_relaxed);
-                    rows.push_back(std::move(r));
-                }
-            }
-
-            // ── Merge fork-child throughput from the shared arena ──────────
-            ShmArena* fa = forkArena.load(std::memory_order_acquire);
-            if (fa && !shmArenaIsShutdown(fa)) {
-                auto forkData = shmArenaReadThroughput(fa);
-                for (const auto& fd : forkData) {
-                    std::string rowName = "fork:" + fd.name;
-                    uint64_t prevSnap = forkSnapCounts[rowName];
-                    uint64_t win      = fd.callCount - prevSnap;
-                    forkSnapCounts[rowName] = fd.callCount;
-
-                    double avgMs = (fd.callCount > 0)
-                        ? (static_cast<double>(fd.totalNs) / 1e6 / fd.callCount) : 0.0;
-                    double cps   = (elapsedSec > 0)
-                        ? (static_cast<double>(win) / elapsedSec) : 0.0;
-                    double fMinMs = (fd.minNs == UINT64_MAX)
-                        ? 0.0 : (static_cast<double>(fd.minNs) / 1e6);
-                    double fMaxMs = static_cast<double>(fd.maxNs) / 1e6;
-
-                    rows.push_back({rowName, fd.callCount, win, avgMs, fMinMs, fMaxMs, cps,
-                                    {fd.latBuckets[0], fd.latBuckets[1],
-                                     fd.latBuckets[2], fd.latBuckets[3],
-                                     fd.latBuckets[4], fd.latBuckets[5],
-                                     fd.latBuckets[6], fd.latBuckets[7]}});
-                }
-            }
-
-            if (rows.empty()) continue;
-
-            // Slowest pipelines first (avg ms descending).
-            std::sort(rows.begin(), rows.end(),
-                [](const Row& a, const Row& b){ return a.avgMs > b.avgMs; });
-
-            size_t maxNameLen = 8;  // "Pipeline"
-            for (const auto& r : rows) maxNameLen = std::max(maxNameLen, r.name.size());
-
-            const int W = static_cast<int>(maxNameLen) + 2;
-
-            // ── Throughput table (always shown when printer is running) ───────────
-            {
-                const int totalWidth = W + 8 + 10 + 10 + 10 + 10;
-                std::ostringstream oss;
-                oss << "\n[Throughput] " << std::string(totalWidth, '-') << '\n';
-                oss << "[Throughput]  "
-                    << std::left  << std::setw(W)  << "Pipeline"
-                    << std::right << std::setw(8)  << "calls"
-                    << std::right << std::setw(10) << "calls/s"
-                    << std::right << std::setw(10) << "avg ms"
-                    << std::right << std::setw(10) << "min ms"
-                    << std::right << std::setw(10) << "max ms"
-                    << '\n';
-                oss << "[Throughput]  " << std::string(totalWidth, '-') << '\n';
-                for (const auto& r : rows) {
-                    oss << "[Throughput]  "
-                        << std::left  << std::setw(W)  << r.name
-                        << std::right << std::setw(8)  << r.total
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(1) << r.cps
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.avgMs
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.minMs
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.maxMs
-                        << '\n';
-                }
-                std::cout << oss.str() << std::flush;
-            }
-
-            // ── Latency percentile table (shown when latencyMode is set) ────────
-            if (latencyMode) {
-                const int totalWidth = W + 8 + 10 + 10 + 10 + 10;
-                std::ostringstream oss;
-                oss << "\n[Latency] " << std::string(totalWidth, '-') << '\n';
-                oss << "[Latency]  "
-                    << std::left  << std::setw(W)  << "Pipeline"
-                    << std::right << std::setw(8)  << "calls"
-                    << std::right << std::setw(10) << "p50 ms"
-                    << std::right << std::setw(10) << "p95 ms"
-                    << std::right << std::setw(10) << "p99 ms"
-                    << std::right << std::setw(10) << "max ms"
-                    << '\n';
-                oss << "[Latency]  " << std::string(totalWidth, '-') << '\n';
-                for (const auto& r : rows) {
-                    double p50 = percentileMs(r.latBuckets, r.total, 50.0);
-                    double p95 = percentileMs(r.latBuckets, r.total, 95.0);
-                    double p99 = percentileMs(r.latBuckets, r.total, 99.0);
-                    oss << "[Latency]  "
-                        << std::left  << std::setw(W)  << r.name
-                        << std::right << std::setw(8)  << r.total
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p50
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p95
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p99
-                        << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.maxMs
-                        << '\n';
-                }
-                std::cout << oss.str() << std::flush;
-            }
-
-            struct SyncGroupRow {
-                std::string groupName;
-                uint64_t callCount;
-                double avgSkewMs;
-                double minSkewMs;
-                double maxSkewMs;
-                std::vector<std::pair<std::string, double>> pipelineAvgDurationsMs;
-            };
-
-            std::vector<SyncGroupRow> syncRows;
-            {
-                std::unique_lock<std::mutex> lk(syncGroupsMutex);
-                for (auto& [gname, entry] : syncGroups) {
-                    uint64_t calls = entry->callCount.load(std::memory_order_relaxed);
-                    if (calls == 0) continue;
-                    uint64_t totalSkew = entry->totalSkewNs.load(std::memory_order_relaxed);
-                    uint64_t minSkew = entry->minSkewNs.load(std::memory_order_relaxed);
-                    uint64_t maxSkew = entry->maxSkewNs.load(std::memory_order_relaxed);
-
-                    double avgSkew = static_cast<double>(totalSkew) / 1e6 / calls;
-                    double minSkewMs = (minSkew == UINT64_MAX) ? 0.0 : (static_cast<double>(minSkew) / 1e6);
-                    double maxSkewMs = static_cast<double>(maxSkew) / 1e6;
-
-                    SyncGroupRow row;
-                    row.groupName = gname;
-                    row.callCount = calls;
-                    row.avgSkewMs = avgSkew;
-                    row.minSkewMs = minSkewMs;
-                    row.maxSkewMs = maxSkewMs;
-
-                    {
-                        std::lock_guard<std::mutex> durLk(entry->durationMutex);
-                        for (auto& [pname, durAtomic] : entry->totalDurationNs) {
-                            uint64_t totalDur = durAtomic.load(std::memory_order_relaxed);
-                            double avgDurMs = static_cast<double>(totalDur) / 1e6 / calls;
-                            row.pipelineAvgDurationsMs.push_back({pname, avgDurMs});
-                        }
-                    }
-                    std::sort(row.pipelineAvgDurationsMs.begin(), row.pipelineAvgDurationsMs.end());
-                    syncRows.push_back(std::move(row));
-                }
-            }
-
-            if (!syncRows.empty()) {
-                size_t maxGroupNameLen = 10;
-                for (const auto& r : syncRows) {
-                    maxGroupNameLen = std::max(maxGroupNameLen, r.groupName.size());
-                }
-                const int GW = static_cast<int>(maxGroupNameLen) + 2;
-                const int totalSyncWidth = GW + 8 + 14 + 14 + 14;
-                std::ostringstream oss;
-                oss << "\n[FrameSync] " << std::string(totalSyncWidth, '-') << '\n';
-                oss << "[FrameSync]  "
-                    << std::left  << std::setw(GW) << "Sync Group"
-                    << std::right << std::setw(8)  << "calls"
-                    << std::right << std::setw(14) << "avg skew ms"
-                    << std::right << std::setw(14) << "min skew ms"
-                    << std::right << std::setw(14) << "max skew ms"
-                    << '\n';
-                oss << "[FrameSync]  " << std::string(totalSyncWidth, '-') << '\n';
-                for (const auto& r : syncRows) {
-                    oss << "[FrameSync]  "
-                        << std::left  << std::setw(GW) << r.groupName
-                        << std::right << std::setw(8)  << r.callCount
-                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.avgSkewMs
-                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.minSkewMs
-                        << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.maxSkewMs
-                        << '\n';
-                    for (const auto& pd : r.pipelineAvgDurationsMs) {
-                        oss << "[FrameSync]    - " << pd.first << " avg work duration: " 
-                            << std::fixed << std::setprecision(3) << pd.second << " ms\n";
-                    }
-                }
-                std::cout << oss.str() << std::flush;
-            }
+            printSnapshot(elapsedSec);
         }
     });
+}
+
+void Interpreter::ThroughputTable::printSnapshot(double elapsedSec) {
+    struct Row {
+        std::string name;
+        uint64_t total, windowCalls;
+        double avgMs, minMs, maxMs, cps;
+        uint64_t latBuckets[8];  // histogram for percentile computation
+    };
+    std::vector<Row> rows;
+
+    {
+        std::unique_lock<std::mutex> lk(mutex);
+        for (auto& [pname, entry] : entries) {
+            uint64_t total = entry->callCount.load(std::memory_order_relaxed);
+            uint64_t ns    = entry->totalNs.load(std::memory_order_relaxed);
+            uint64_t minNs = entry->minNs.load(std::memory_order_relaxed);
+            uint64_t maxNs = entry->maxNs.load(std::memory_order_relaxed);
+
+            uint64_t win     = total - entry->snapCount;
+            entry->snapCount = total;
+
+            double avgMs = (total > 0) ? (static_cast<double>(ns) / 1e6 / total) : 0.0;
+            double cps   = (elapsedSec > 0) ? (static_cast<double>(win) / elapsedSec) : 0.0;
+            double minMs = (minNs == UINT64_MAX) ? 0.0 : (static_cast<double>(minNs) / 1e6);
+            double maxMs = static_cast<double>(maxNs) / 1e6;
+
+            Row r;
+            r.name        = pname;
+            r.total       = total;
+            r.windowCalls = win;
+            r.avgMs       = avgMs;
+            r.minMs       = minMs;
+            r.maxMs       = maxMs;
+            r.cps         = cps;
+            for (int b = 0; b < 8; b++)
+                r.latBuckets[b] = entry->latBuckets[b].load(
+                    std::memory_order_relaxed);
+            rows.push_back(std::move(r));
+        }
+    }
+
+    // ── Merge fork-child throughput from the shared arena ──────────
+    ShmArena* fa = forkArena.load(std::memory_order_acquire);
+    if (fa && !shmArenaIsShutdown(fa)) {
+        auto forkData = shmArenaReadThroughput(fa);
+        for (const auto& fd : forkData) {
+            std::string rowName = "fork:" + fd.name;
+            uint64_t prevSnap = forkSnapCounts[rowName];
+            uint64_t win      = fd.callCount - prevSnap;
+            forkSnapCounts[rowName] = fd.callCount;
+
+            double avgMs = (fd.callCount > 0)
+                ? (static_cast<double>(fd.totalNs) / 1e6 / fd.callCount) : 0.0;
+            double cps   = (elapsedSec > 0)
+                ? (static_cast<double>(win) / elapsedSec) : 0.0;
+            double fMinMs = (fd.minNs == UINT64_MAX)
+                ? 0.0 : (static_cast<double>(fd.minNs) / 1e6);
+            double fMaxMs = static_cast<double>(fd.maxNs) / 1e6;
+
+            rows.push_back({rowName, fd.callCount, win, avgMs, fMinMs, fMaxMs, cps,
+                            {fd.latBuckets[0], fd.latBuckets[1],
+                             fd.latBuckets[2], fd.latBuckets[3],
+                             fd.latBuckets[4], fd.latBuckets[5],
+                             fd.latBuckets[6], fd.latBuckets[7]}});
+        }
+    }
+
+    if (rows.empty()) return;
+
+    // Slowest pipelines first (avg ms descending).
+    std::sort(rows.begin(), rows.end(),
+        [](const Row& a, const Row& b){ return a.avgMs > b.avgMs; });
+
+    size_t maxNameLen = 8;  // "Pipeline"
+    for (const auto& r : rows) maxNameLen = std::max(maxNameLen, r.name.size());
+
+    const int W = static_cast<int>(maxNameLen) + 2;
+
+    // ── Throughput table (always shown when printer is running) ───────────
+    {
+        const int totalWidth = W + 8 + 10 + 10 + 10 + 10;
+        std::ostringstream oss;
+        oss << "\n[Throughput] " << std::string(totalWidth, '-') << '\n';
+        oss << "[Throughput]  "
+            << std::left  << std::setw(W)  << "Pipeline"
+            << std::right << std::setw(8)  << "calls"
+            << std::right << std::setw(10) << "calls/s"
+            << std::right << std::setw(10) << "avg ms"
+            << std::right << std::setw(10) << "min ms"
+            << std::right << std::setw(10) << "max ms"
+            << '\n';
+        oss << "[Throughput]  " << std::string(totalWidth, '-') << '\n';
+        for (const auto& r : rows) {
+            oss << "[Throughput]  "
+                << std::left  << std::setw(W)  << r.name
+                << std::right << std::setw(8)  << r.total
+                << std::right << std::setw(10) << std::fixed << std::setprecision(1) << r.cps
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.avgMs
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.minMs
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.maxMs
+                << '\n';
+        }
+        std::cout << oss.str() << std::flush;
+    }
+
+    // ── Latency percentile table (shown when latencyMode is set) ────────
+    if (latencyMode) {
+        const int totalWidth = W + 8 + 10 + 10 + 10 + 10;
+        std::ostringstream oss;
+        oss << "\n[Latency] " << std::string(totalWidth, '-') << '\n';
+        oss << "[Latency]  "
+            << std::left  << std::setw(W)  << "Pipeline"
+            << std::right << std::setw(8)  << "calls"
+            << std::right << std::setw(10) << "p50 ms"
+            << std::right << std::setw(10) << "p95 ms"
+            << std::right << std::setw(10) << "p99 ms"
+            << std::right << std::setw(10) << "max ms"
+            << '\n';
+        oss << "[Latency]  " << std::string(totalWidth, '-') << '\n';
+        for (const auto& r : rows) {
+            double p50 = percentileMs(r.latBuckets, r.total, 50.0);
+            double p95 = percentileMs(r.latBuckets, r.total, 95.0);
+            double p99 = percentileMs(r.latBuckets, r.total, 99.0);
+            oss << "[Latency]  "
+                << std::left  << std::setw(W)  << r.name
+                << std::right << std::setw(8)  << r.total
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p50
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p95
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << p99
+                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << r.maxMs
+                << '\n';
+        }
+        std::cout << oss.str() << std::flush;
+    }
+
+    struct SyncGroupRow {
+        std::string groupName;
+        uint64_t callCount;
+        double avgSkewMs;
+        double minSkewMs;
+        double maxSkewMs;
+        std::vector<std::pair<std::string, double>> pipelineAvgDurationsMs;
+    };
+
+    std::vector<SyncGroupRow> syncRows;
+    {
+        std::unique_lock<std::mutex> lk(syncGroupsMutex);
+        for (auto& [gname, entry] : syncGroups) {
+            uint64_t calls = entry->callCount.load(std::memory_order_relaxed);
+            if (calls == 0) continue;
+            uint64_t totalSkew = entry->totalSkewNs.load(std::memory_order_relaxed);
+            uint64_t minSkew = entry->minSkewNs.load(std::memory_order_relaxed);
+            uint64_t maxSkew = entry->maxSkewNs.load(std::memory_order_relaxed);
+
+            double avgSkew = static_cast<double>(totalSkew) / 1e6 / calls;
+            double minSkewMs = (minSkew == UINT64_MAX) ? 0.0 : (static_cast<double>(minSkew) / 1e6);
+            double maxSkewMs = static_cast<double>(maxSkew) / 1e6;
+
+            SyncGroupRow row;
+            row.groupName = gname;
+            row.callCount = calls;
+            row.avgSkewMs = avgSkew;
+            row.minSkewMs = minSkewMs;
+            row.maxSkewMs = maxSkewMs;
+
+            {
+                std::lock_guard<std::mutex> durLk(entry->durationMutex);
+                for (auto& [pname, durAtomic] : entry->totalDurationNs) {
+                    uint64_t totalDur = durAtomic.load(std::memory_order_relaxed);
+                    double avgDurMs = static_cast<double>(totalDur) / 1e6 / calls;
+                    row.pipelineAvgDurationsMs.push_back({pname, avgDurMs});
+                }
+            }
+            std::sort(row.pipelineAvgDurationsMs.begin(), row.pipelineAvgDurationsMs.end());
+            syncRows.push_back(std::move(row));
+        }
+    }
+
+    if (!syncRows.empty()) {
+        size_t maxGroupNameLen = 10;
+        for (const auto& r : syncRows) {
+            maxGroupNameLen = std::max(maxGroupNameLen, r.groupName.size());
+        }
+        const int GW = static_cast<int>(maxGroupNameLen) + 2;
+        const int totalSyncWidth = GW + 8 + 14 + 14 + 14;
+        std::ostringstream oss;
+        oss << "\n[FrameSync] " << std::string(totalSyncWidth, '-') << '\n';
+        oss << "[FrameSync]  "
+            << std::left  << std::setw(GW) << "Sync Group"
+            << std::right << std::setw(8)  << "calls"
+            << std::right << std::setw(14) << "avg skew ms"
+            << std::right << std::setw(14) << "min skew ms"
+            << std::right << std::setw(14) << "max skew ms"
+            << '\n';
+        oss << "[FrameSync]  " << std::string(totalSyncWidth, '-') << '\n';
+        for (const auto& r : syncRows) {
+            oss << "[FrameSync]  "
+                << std::left  << std::setw(GW) << r.groupName
+                << std::right << std::setw(8)  << r.callCount
+                << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.avgSkewMs
+                << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.minSkewMs
+                << std::right << std::setw(14) << std::fixed << std::setprecision(4) << r.maxSkewMs
+                << '\n';
+            for (const auto& pd : r.pipelineAvgDurationsMs) {
+                oss << "[FrameSync]    - " << pd.first << " avg work duration: " 
+                    << std::fixed << std::setprecision(3) << pd.second << " ms\n";
+            }
+        }
+        std::cout << oss.str() << std::flush;
+    }
+}
+
+void Interpreter::printThroughput(std::ostream& os) {
+    (void)os;
+    if (_throughputTable) {
+        auto now = std::chrono::steady_clock::now();
+        double elapsedSec = std::chrono::duration<double>(now - _throughputTable->lastSnapshotTime).count();
+        if (elapsedSec <= 0.0) elapsedSec = 1.0;
+        _throughputTable->lastSnapshotTime = now;
+        _throughputTable->printSnapshot(elapsedSec);
+    } else {
+        std::cout << "Throughput tracking is not active." << std::endl;
+    }
 }
 
 } // namespace visionpipe

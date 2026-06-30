@@ -42,7 +42,99 @@
   #define PARAM_CLOSE_SOCK ::close
 #endif
 
+#include <opencv2/core.hpp>
+#include <thread>
+
 using namespace visionpipe;
+
+static void inspectMat(const std::string& name, const cv::Mat& mat) {
+    if (mat.empty()) {
+        std::cout << "Matrix '" << name << "' is empty." << std::endl;
+        return;
+    }
+    std::cout << "Matrix '" << name << "' details:" << std::endl;
+    std::cout << "  Dimensions: " << mat.dims << "D" << std::endl;
+    std::cout << "  Rows x Cols: " << mat.rows << " x " << mat.cols << std::endl;
+    std::cout << "  Channels: " << mat.channels() << std::endl;
+    
+    // Type description
+    std::string typeStr;
+    int depth = mat.depth();
+    switch (depth) {
+        case CV_8U:  typeStr = "8U"; break;
+        case CV_8S:  typeStr = "8S"; break;
+        case CV_16U: typeStr = "16U"; break;
+        case CV_16S: typeStr = "16S"; break;
+        case CV_32S: typeStr = "32S"; break;
+        case CV_32F: typeStr = "32F"; break;
+        case CV_64F: typeStr = "64F"; break;
+        default:     typeStr = "UserType"; break;
+    }
+    typeStr += "C" + std::to_string(mat.channels());
+    std::cout << "  Type: " << typeStr << " (depth code: " << depth << ")" << std::endl;
+    std::cout << "  Element size: " << mat.elemSize() << " bytes" << std::endl;
+    std::cout << "  Total elements: " << mat.total() << std::endl;
+    std::cout << "  Continuous: " << (mat.isContinuous() ? "Yes" : "No") << std::endl;
+    
+    if (mat.dims == 2 && mat.total() > 0) {
+        if (mat.channels() == 1) {
+            double minVal = 0, maxVal = 0;
+            cv::Point minLoc, maxLoc;
+            cv::minMaxLoc(mat, &minVal, &maxVal, &minLoc, &maxLoc);
+            std::cout << "  Min: " << minVal << " at " << minLoc << std::endl;
+            std::cout << "  Max: " << maxVal << " at " << maxLoc << std::endl;
+            cv::Scalar mean = cv::mean(mat);
+            std::cout << "  Mean: " << mean[0] << std::endl;
+        } else {
+            cv::Scalar mean = cv::mean(mat);
+            std::cout << "  Mean (channel-wise): ";
+            for (int c = 0; c < mat.channels() && c < 4; ++c) {
+                std::cout << "C" << c << "=" << mean[c] << " ";
+            }
+            std::cout << std::endl;
+        }
+        
+        std::cout << "  Data sample (top-left 5x5):" << std::endl;
+        int maxR = std::min(mat.rows, 5);
+        int maxC = std::min(mat.cols, 5);
+        for (int r = 0; r < maxR; ++r) {
+            std::cout << "    ";
+            for (int c = 0; c < maxC; ++c) {
+                if (mat.channels() == 1) {
+                    if (depth == CV_8U) std::cout << (int)mat.at<uchar>(r, c) << " ";
+                    else if (depth == CV_32F) std::cout << mat.at<float>(r, c) << " ";
+                    else if (depth == CV_64F) std::cout << mat.at<double>(r, c) << " ";
+                    else std::cout << "? ";
+                } else if (mat.channels() == 3) {
+                    if (depth == CV_8U) {
+                        auto v = mat.at<cv::Vec3b>(r, c);
+                        std::cout << "[" << (int)v[0] << "," << (int)v[1] << "," << (int)v[2] << "] ";
+                    } else if (depth == CV_32F) {
+                        auto v = mat.at<cv::Vec3f>(r, c);
+                        std::cout << "[" << v[0] << "," << v[1] << "," << v[2] << "] ";
+                    } else {
+                        std::cout << "[?,?.?] ";
+                    }
+                } else {
+                    std::cout << "... ";
+                }
+            }
+            std::cout << std::endl;
+        }
+    }
+}
+
+static std::string escapeWireString(const std::string& input) {
+    std::string out;
+    for (char c : input) {
+        if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\\') out += "\\\\";
+        else out += c;
+    }
+    return out;
+}
 
 // ============================================================================
 // Global state
@@ -98,6 +190,7 @@ struct CLIOptions {
     bool throughputMode = false;            // Debug throughput profiling
     double throughputIntervalSec = 1.0;    // Print interval for throughput table
     bool latencyMode = false;              // Latency percentile reporting (p50/p95/p99)
+    bool cliMode = false;                  // Run with interactive CLI REPL
 };
 
 // ============================================================================
@@ -149,6 +242,7 @@ Run Options:
   --no-display             Disable display windows
   --fps <rate>             Target frame rate (0 = unlimited)
   --fps-counting           Enable frame counting (disabled by default for long-running pipelines)
+  --cli                    Start interactive CLI shell while running the pipeline
   --throughput             Enable debug throughput mode (calls/s, avg/min/max ms per pipeline)
   --throughput-interval N  Refresh interval in seconds (default: 1.0, requires --throughput)
   --latency                Enable latency percentile mode (p50/p95/p99/max per pipeline,
@@ -312,6 +406,8 @@ CLIOptions parseArgs(int argc, char* argv[]) {
             opts.throughputIntervalSec = std::stod(argv[++i]);
         } else if (arg == "--latency") {
             opts.latencyMode = true;
+        } else if (arg == "--cli") {
+            opts.cliMode = true;
         } else if (arg == "--port" && i + 1 < argc) {
             opts.port = std::stoi(argv[++i]);
         } else if (arg[0] != '-' && opts.scriptPath.empty()) {
@@ -384,6 +480,7 @@ int cmdRun(const CLIOptions& opts) {
         config.interpreterConfig.throughputMode = opts.throughputMode;
         config.interpreterConfig.throughputPrintIntervalSec = opts.throughputIntervalSec;
         config.interpreterConfig.latencyMode = opts.latencyMode;
+        config.interpreterConfig.cliMode = opts.cliMode;
         
         // Create runtime
         Runtime runtime(config);
@@ -458,8 +555,156 @@ int cmdRun(const CLIOptions& opts) {
             std::cout << "[VisionPipe] Starting pipeline..." << std::endl;
         }
         
-        // Run
-        int result = runtime.run(opts.scriptPath);
+        int result = 0;
+        
+        if (opts.cliMode) {
+            std::atomic<bool> runFinished{false};
+            std::atomic<int> runResult{0};
+            
+            std::thread runThread([&]() {
+                try {
+                    runResult.store(runtime.run(opts.scriptPath));
+                } catch (const std::exception& e) {
+                    std::cerr << "\n[Error in pipeline thread] " << e.what() << std::endl;
+                    runResult.store(1);
+                } catch (...) {
+                    std::cerr << "\n[Error in pipeline thread] Unknown exception" << std::endl;
+                    runResult.store(1);
+                }
+                runFinished.store(true);
+            });
+            
+            // Wait a little bit for pipeline to initialize
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            
+            std::cout << "[VisionPipe] CLI Mode active. Type 'help' for commands." << std::endl;
+            std::string line;
+            while (!runFinished.load() && g_running.load()) {
+                std::cout << "visionpipe> " << std::flush;
+                if (!std::getline(std::cin, line)) {
+                    // EOF
+                    break;
+                }
+                if (line.empty()) continue;
+                
+                std::istringstream iss(line);
+                std::string cmd;
+                iss >> cmd;
+                
+                if (cmd == "help" || cmd == "h") {
+                    std::cout << "Available commands:" << std::endl;
+                    std::cout << "  params list                - List all declared runtime parameters" << std::endl;
+                    std::cout << "  params get <name>          - Get current value of a parameter" << std::endl;
+                    std::cout << "  params set <name>=<value>  - Set a parameter value (can be JSON/YAML)" << std::endl;
+                    std::cout << "  inspect <var>              - Inspect a matrix variable (shape, data sample)" << std::endl;
+                    std::cout << "  throughput                 - Show performance stats (throughput/latency)" << std::endl;
+                    std::cout << "  quit, exit                 - Stop the pipeline and exit" << std::endl;
+                } else if (cmd == "quit" || cmd == "exit" || cmd == "q") {
+                    std::cout << "[VisionPipe] Stopping pipeline..." << std::endl;
+                    runtime.stop();
+                    break;
+                } else if (cmd == "throughput") {
+                    runtime.printThroughput();
+                } else if (cmd == "params") {
+                    std::string action;
+                    iss >> action;
+                    if (action == "list") {
+                        if (auto store = runtime.interpreter().paramStore()) {
+                            std::cout << "Runtime Parameters:" << std::endl;
+                            auto list = store->list();
+                            for (const auto& [name, val] : list) {
+                                std::cout << "  " << name << " = " << val.toWireString() << " (" << paramTypeToString(val.type) << ")" << std::endl;
+                            }
+                        } else {
+                            std::cout << "No parameter store active." << std::endl;
+                        }
+                    } else if (action == "get") {
+                        std::string name;
+                        iss >> name;
+                        if (name.empty()) {
+                            std::cout << "Usage: params get <name>" << std::endl;
+                        } else {
+                            if (auto store = runtime.interpreter().paramStore()) {
+                                if (store->has(name)) {
+                                    std::cout << name << " = " << store->get(name).toWireString() << std::endl;
+                                } else {
+                                    std::cout << "Parameter not found: " << name << std::endl;
+                                }
+                            } else {
+                                std::cout << "No parameter store active." << std::endl;
+                            }
+                        }
+                    } else if (action == "set") {
+                        std::string rest;
+                        std::getline(iss, rest);
+                        if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+                        
+                        size_t eq = rest.find('=');
+                        std::string name, valStr;
+                        if (eq != std::string::npos) {
+                            name = rest.substr(0, eq);
+                            valStr = rest.substr(eq + 1);
+                        } else {
+                            std::istringstream valIss(rest);
+                            valIss >> name;
+                            std::getline(valIss, valStr);
+                            if (!valStr.empty() && valStr.front() == ' ') valStr.erase(0, 1);
+                        }
+                        
+                        while (!name.empty() && name.back() == ' ') name.pop_back();
+                        while (!name.empty() && name.front() == ' ') name.erase(0, 1);
+                        
+                        if (name.empty() || valStr.empty()) {
+                            std::cout << "Usage: params set <name>=<value>  or  params set <name> <value>" << std::endl;
+                        } else {
+                            if (auto store = runtime.interpreter().paramStore()) {
+                                try {
+                                    store->setFromString(name, valStr);
+                                    std::cout << "Successfully set " << name << " to " << valStr << std::endl;
+                                } catch (const std::exception& e) {
+                                    std::cout << "Error setting parameter: " << e.what() << std::endl;
+                                }
+                            } else {
+                                std::cout << "No parameter store active." << std::endl;
+                            }
+                        }
+                    } else {
+                        std::cout << "Usage: params [list|get <name>|set <name>=<value>]" << std::endl;
+                    }
+                } else if (cmd == "inspect") {
+                    std::string name;
+                    iss >> name;
+                    if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+                        name = name.substr(1, name.size() - 2);
+                    }
+                    if (name.empty()) {
+                        std::cout << "Usage: inspect <matrix_variable_name>" << std::endl;
+                    } else {
+                        if (runtime.interpreter().hasVariable(name)) {
+                            auto var = runtime.interpreter().getVariable(name);
+                            if (var.isMat()) {
+                                inspectMat(name, var.asMat());
+                            } else {
+                                std::cout << "Variable '" << name << "' is not a matrix (type is " << var.typeString() << ")" << std::endl;
+                            }
+                        } else {
+                            std::cout << "Variable not found: " << name << std::endl;
+                        }
+                    }
+                } else {
+                    std::cout << "Unknown command: " << cmd << ". Type 'help' for available commands." << std::endl;
+                }
+            }
+            
+            runtime.stop();
+            if (runThread.joinable()) {
+                runThread.join();
+            }
+            result = runResult.load();
+        } else {
+            result = runtime.run(opts.scriptPath);
+        }
+        
         g_runtime = nullptr;  // Clear before exit
         
         // Print statistics
@@ -725,7 +970,7 @@ int cmdParams(int argc, char* argv[], int argOffset) {
                 return 1;
             }
             std::string resp = paramSendCmd(port,
-                "SET " + kv.substr(0, eq) + " " + kv.substr(eq + 1));
+                "SET " + kv.substr(0, eq) + " " + escapeWireString(kv.substr(eq + 1)));
             std::cout << resp << std::endl;
         } else {
             std::cerr << "[params] Unknown sub-command: " << sub << std::endl;
@@ -754,7 +999,7 @@ int cmdParams(int argc, char* argv[], int argOffset) {
             std::string kv = input.substr(4);
             size_t eq = kv.find('=');
             if (eq == std::string::npos) { std::cerr << "Expected name=value" << std::endl; continue; }
-            cmd = "SET " + kv.substr(0, eq) + " " + kv.substr(eq + 1);
+            cmd = "SET " + kv.substr(0, eq) + " " + escapeWireString(kv.substr(eq + 1));
         } else {
             // pass-through raw protocol command
             cmd = input;

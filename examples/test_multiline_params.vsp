@@ -1,0 +1,25 @@
+# test_multiline_params.vsp
+params [
+  calib: dict = {fx: 800.0, fy: 800.0, cx: 320.0, cy: 240.0},
+  gain: float = 1.0,
+  mode: string = "passthrough"
+]
+
+on_params @calib
+  log("--- Calibration updated ---")
+  log("  fx =", @calib["fx"])
+  log("  fy =", @calib["fy"])
+  log("  cx =", @calib["cx"])
+  log("  cy =", @calib["cy"])
+  log("---------------------------")
+end
+
+pipeline main
+  # A simple mock source to keep pipeline running
+  frame = mock_frame(width=640, height=480, pattern="color")
+  let offset = @gain
+  # just log periodically to show pipeline is alive
+  sleep_ms(1000)
+end
+
+exec_loop main

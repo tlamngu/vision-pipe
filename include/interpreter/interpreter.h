@@ -9,6 +9,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <iostream>
 #include <thread>
 #include <unordered_map>
 #include <functional>
@@ -49,6 +50,7 @@ struct InterpreterConfig {
     // of) the throughput table.  Works for both in-process pipelines and
     // exec_fork child processes (via the shared ShmArena).
     bool   latencyMode              = false;
+    bool   cliMode                  = false;
 };
 
 /**
@@ -232,6 +234,11 @@ public:
      * @brief Get number of frames processed in exec_loop
      */
     uint64_t framesProcessed() const { return _framesProcessed; }
+    
+    /**
+     * @brief Print current throughput stats
+     */
+    void printThroughput(std::ostream& os = std::cout);
     
 private:
     InterpreterConfig _config;
@@ -464,6 +471,8 @@ private:
         void recordSync(const std::string& groupName, uint64_t skewNs, const std::unordered_map<std::string, uint64_t>& durations);
         void startPrinter(double intervalSec);
         void stopPrinter();
+        void printSnapshot(double elapsedSec);
+        std::chrono::steady_clock::time_point lastSnapshotTime = std::chrono::steady_clock::now();
         ~ThroughputTable() { stopPrinter(); }
     };
     std::shared_ptr<ThroughputTable> _throughputTable;

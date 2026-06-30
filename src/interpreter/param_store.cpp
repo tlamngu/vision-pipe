@@ -81,11 +81,7 @@ std::string ParamValue::toWireString() const {
     if (std::holds_alternative<std::monostate>(storage)) return "null";
     if (std::holds_alternative<std::string>(storage)) {
         const auto& s = std::get<std::string>(storage);
-        // ARRAY/DICT/MAT are stored as raw JSON/YAML strings – emit as-is
-        if (type == ParamType::ARRAY || type == ParamType::DICT || type == ParamType::MAT) {
-            return s;
-        }
-        // JSON-escape regular strings
+        // JSON-escape everything, including ARRAY/DICT/MAT to avoid raw newlines on the wire
         std::string out = "\"";
         for (char c : s) {
             if (c == '"')  out += "\\\"";
@@ -107,6 +103,29 @@ std::string ParamValue::toWireString() const {
     return "null";
 }
 
+static std::string unescapeString(const std::string& str) {
+    std::string res;
+    res.reserve(str.size());
+    for (size_t i = 0; i < str.size(); ++i) {
+        if (str[i] == '\\' && i + 1 < str.size()) {
+            char next = str[i + 1];
+            switch (next) {
+                case 'n': res += '\n'; break;
+                case 'r': res += '\r'; break;
+                case 't': res += '\t'; break;
+                case '\\': res += '\\'; break;
+                case '"': res += '"'; break;
+                case '\'': res += '\''; break;
+                default: res += next; break;
+            }
+            ++i;
+        } else {
+            res += str[i];
+        }
+    }
+    return res;
+}
+
 ParamValue ParamValue::fromWireString(const std::string& s, ParamType hint) {
     if (s == "null") return ParamValue{};
 
@@ -126,49 +145,56 @@ ParamValue ParamValue::fromWireString(const std::string& s, ParamType hint) {
     if (hint == ParamType::STRING) {
         // Strip surrounding quotes if present
         if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-            return ParamValue(s.substr(1, s.size() - 2));
+            return ParamValue(unescapeString(s.substr(1, s.size() - 2)));
         }
-        return ParamValue(s);
+        return ParamValue(unescapeString(s));
     }
     if (hint == ParamType::ARRAY || hint == ParamType::DICT || hint == ParamType::MAT) {
         std::string raw = s;
         if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
             raw = raw.substr(1, raw.size() - 2);
         }
-        return ParamValue(raw, hint);
+        return ParamValue(unescapeString(raw), hint);
     }
 
     // Auto-detect
     if (s == "true")  return ParamValue(true);
     if (s == "false") return ParamValue(false);
 
-    if (s.front() == '[' && s.back() == ']') {
-        return ParamValue(s, ParamType::ARRAY);
-    }
-    if (s.front() == '{' && s.back() == '}') {
-        return ParamValue(s, ParamType::DICT);
-    }
-
-    // Try int
-    try {
-        size_t pos;
-        int64_t iv = std::stoll(s, &pos);
-        if (pos == s.size()) return ParamValue(iv);
-    } catch (...) {}
-
-    // Try float
-    try {
-        size_t pos;
-        double dv = std::stod(s, &pos);
-        if (pos == s.size()) return ParamValue(dv);
-    } catch (...) {}
-
-    // Strip quotes for strings from wire
+    std::string unquoted = s;
+    bool wasQuoted = false;
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-        return ParamValue(s.substr(1, s.size() - 2));
+        unquoted = s.substr(1, s.size() - 2);
+        wasQuoted = true;
+    }
+    std::string unescaped = unescapeString(unquoted);
+
+    if (!unescaped.empty()) {
+        if (unescaped.front() == '[' && unescaped.back() == ']') {
+            return ParamValue(unescaped, ParamType::ARRAY);
+        }
+        if (unescaped.front() == '{' && unescaped.back() == '}') {
+            return ParamValue(unescaped, ParamType::DICT);
+        }
     }
 
-    return ParamValue(s);  // treat as string
+    if (!wasQuoted) {
+        // Try int
+        try {
+            size_t pos;
+            int64_t iv = std::stoll(unescaped, &pos);
+            if (pos == unescaped.size()) return ParamValue(iv);
+        } catch (...) {}
+
+        // Try float
+        try {
+            size_t pos;
+            double dv = std::stod(unescaped, &pos);
+            if (pos == unescaped.size()) return ParamValue(dv);
+        } catch (...) {}
+    }
+
+    return ParamValue(unescaped);  // treat as string
 }
 
 // ============================================================================

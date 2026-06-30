@@ -10,6 +10,7 @@
 #include <atomic>
 #include <thread>
 #include <chrono>
+#include <iostream>
 
 namespace visionpipe {
 
@@ -272,6 +273,11 @@ public:
      * @brief List all current parameter values.
      */
     std::unordered_map<std::string, ParamValue> listParams() const;
+
+    /**
+     * @brief Print throughput statistics to a stream.
+     */
+    void printThroughput(std::ostream& os = std::cout);
 
     /**
      * @brief Subscribe to parameter changes.

@@ -411,6 +411,9 @@ void Runtime::handleError(const std::string& error) {
         std::cerr << "Runtime error: " << error << std::endl;
     }
 }
+void Runtime::printThroughput(std::ostream& os) {
+    _interpreter.printThroughput(os);
+}
 
 // ============================================================================
 // Utility functions
