@@ -113,6 +113,12 @@ public:
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
 };
 
+class ArrayToMatItem : public InterpreterItem {
+public:
+    ArrayToMatItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
 // ===== Array items ===========================================================
 class ArrayPushItem : public InterpreterItem {
 public:

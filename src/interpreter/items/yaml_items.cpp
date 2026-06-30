@@ -816,6 +816,7 @@ void registerYamlItems(ItemRegistry& registry) {
     registry.add<JsonDumpItem>();
     registry.add<DictToArrayItem>();
     registry.add<MatToDictItem>();
+    registry.add<ArrayToMatItem>();
     registry.add<ArrayPushItem>();
     registry.add<ArrayGetItem>();
     registry.add<ArraySizeItem>();
@@ -1180,6 +1181,53 @@ ExecutionResult MatToDictItem::execute(const std::vector<RuntimeValue>& args, Ex
     dict->set("type",     RuntimeValue(static_cast<int64_t>(mat.type())));
     dict->set("depth",    RuntimeValue(static_cast<int64_t>(mat.depth())));
     return ExecutionResult::ok(RuntimeValue::fromDict(dict));
+}
+
+ArrayToMatItem::ArrayToMatItem() {
+    _functionName = "to_mat";
+    _description = "Converts an array (or nested array representing a 2D matrix) to a cv::Mat.";
+    _category = "data";
+    _params = {ParamDef::required("array", BaseType::ARRAY, "The source array")};
+    _example = "mat = to_mat(my_arr)";
+    _returnType = "mat";
+    _tags = {"array", "mat", "convert"};
+}
+
+ExecutionResult ArrayToMatItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    if (args.empty() || !args[0].isArray()) {
+        return ExecutionResult::fail("to_mat: first argument must be an array");
+    }
+    
+    const auto& arr = args[0].asArray();
+    if (arr.empty()) {
+        return ExecutionResult::ok(cv::Mat());
+    }
+    
+    // Check if it's a 2D array (list of lists)
+    bool is2D = arr[0].isArray();
+    if (is2D) {
+        int rows = arr.size();
+        int cols = arr[0].asArray().size();
+        cv::Mat mat(rows, cols, CV_64F);
+        for (int r = 0; r < rows; ++r) {
+            if (!arr[r].isArray() || (int)arr[r].asArray().size() != cols) {
+                return ExecutionResult::fail("to_mat: 2D array must have uniform column dimensions");
+            }
+            const auto& rowArr = arr[r].asArray();
+            for (int c = 0; c < cols; ++c) {
+                mat.at<double>(r, c) = rowArr[c].asNumber();
+            }
+        }
+        return ExecutionResult::ok(mat);
+    } else {
+        // 1D array (vector) -> 1 x N matrix
+        int cols = arr.size();
+        cv::Mat mat(1, cols, CV_64F);
+        for (int c = 0; c < cols; ++c) {
+            mat.at<double>(0, c) = arr[c].asNumber();
+        }
+        return ExecutionResult::ok(mat);
+    }
 }
 
 ArrayPushItem::ArrayPushItem() {
