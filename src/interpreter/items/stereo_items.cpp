@@ -8,6 +8,32 @@
 
 namespace visionpipe {
 
+// ---------------------------------------------------------------------------
+// Zero-copy UMat helper for ARM unified-memory SoCs
+//
+// On ARM (Mali, Adreno, PowerVR) CPU and GPU share the same physical DRAM.
+// cv::Mat::getUMat(ACCESS_*) wraps the existing host buffer with a
+// CL_MEM_USE_HOST_PTR OpenCL buffer — no memcpy, no extra allocation.
+// Falls back to copyTo() (with a one-shot warning) when the allocator does
+// not support zero-copy (e.g. externally-mapped or non-contiguous memory).
+// ---------------------------------------------------------------------------
+static cv::UMat toUMatZeroCopy(const cv::Mat& m, bool& zeroCopyUsed,
+                                bool verbose, const char* tag) {
+    try {
+        cv::UMat u = m.getUMat(cv::ACCESS_READ);
+        zeroCopyUsed = true;
+        return u;
+    } catch (const cv::Exception& e) {
+        zeroCopyUsed = false;
+        if (verbose)
+            std::cout << "[" << tag << "] Zero-copy unavailable (" << e.what()
+                      << ") — falling back to memcpy upload" << std::endl;
+        cv::UMat u;
+        m.copyTo(u);
+        return u;
+    }
+}
+
 void registerStereoItems(ItemRegistry& registry) {
     registry.add<StereoBMItem>();
     registry.add<StereoSGBMItem>();
@@ -759,25 +785,29 @@ ExecutionResult FisheyeInitUndistortRectifyMapItem::execute(const std::vector<Ru
     cv::Mat map1, map2;
     cv::fisheye::initUndistortRectifyMap(K, D, R, P, imgSize, CV_32FC1, map1, map2);
 
+    // Always store CPU maps so remap() has a fallback
+    ctx.cacheManager->set(prefix + "1", map1);
+    ctx.cacheManager->set(prefix + "2", map2);
+
     if (useGpu && cv::ocl::haveOpenCL()) {
-        // Upload to GPU-resident UMat — subsequent remap() calls using these
-        // cache IDs will automatically use the UMat T-API path in RemapItem.
-        cv::UMat umap1, umap2;
-        map1.copyTo(umap1);
-        map2.copyTo(umap2);
-        // Also store CPU maps as fallback (remap reads CPU copy if UMat not set)
-        ctx.cacheManager->set(prefix + "1", map1);
-        ctx.cacheManager->set(prefix + "2", map2);
-        // Store pre-uploaded UMat copies under a GPU-tagged key
+        // Zero-copy path: wrap the CPU map buffers with CL_MEM_USE_HOST_PTR.
+        // On ARM unified memory no data moves — the GPU reads the same
+        // physical pages the CPU just wrote. Falls back to copyTo() if the
+        // allocator cannot provide a host-ptr-compatible buffer.
+        bool zc1 = false, zc2 = false;
+        cv::UMat umap1 = toUMatZeroCopy(map1, zc1, ctx.verbose, "FISHEYE-MAP");
+        cv::UMat umap2 = toUMatZeroCopy(map2, zc2, ctx.verbose, "FISHEYE-MAP");
+
+        // Store the UMat-backed CPU view so RemapItem can re-acquire zero-copy.
+        // getMat(ACCESS_READ) on a USE_HOST_PTR UMat is also zero-copy.
         ctx.cacheManager->set(prefix + "1_gpu", umap1.getMat(cv::ACCESS_READ).clone());
         ctx.cacheManager->set(prefix + "2_gpu", umap2.getMat(cv::ACCESS_READ).clone());
+
         if (ctx.verbose)
-            std::cout << "[FISHEYE-MAP] GPU mode: maps uploaded to OpenCL UMat (prefix=" << prefix << ")" << std::endl;
-    } else {
-        ctx.cacheManager->set(prefix + "1", map1);
-        ctx.cacheManager->set(prefix + "2", map2);
-        if (useGpu && ctx.verbose)
-            std::cout << "[FISHEYE-MAP] use_gpu=true but OpenCL unavailable — using CPU maps" << std::endl;
+            std::cout << "[FISHEYE-MAP] GPU maps ready (prefix=" << prefix
+                      << ") zero-copy=" << (zc1 && zc2 ? "yes" : "partial/no") << std::endl;
+    } else if (useGpu) {
+        std::cout << "[FISHEYE-MAP] WARNING: use_gpu=true but OpenCL unavailable — CPU maps only" << std::endl;
     }
 
     return ExecutionResult::ok(ctx.currentMat);
@@ -842,30 +872,33 @@ ExecutionResult FisheyeUndistortItem::execute(const std::vector<RuntimeValue>& a
     cv::Size imgSize = ctx.currentMat.size();
 
     if (useGpu && cv::ocl::haveOpenCL()) {
-        // ── GPU path: build maps → upload → cv::remap via T-API ──────────────
+        // ── GPU path: build maps → zero-copy UMat → cv::remap via T-API ─────
         cv::Mat map1, map2;
         cv::fisheye::initUndistortRectifyMap(
             K, D, cv::Matx33d::eye(), Knew, imgSize, CV_32FC1, map1, map2);
 
-        cv::UMat usrc, umap1, umap2, udst;
-        ctx.currentMat.copyTo(usrc);
-        map1.copyTo(umap1);
-        map2.copyTo(umap2);
+        // Zero-copy: wrap CPU buffers with CL_MEM_USE_HOST_PTR on ARM SoCs.
+        // Falls back to copyTo() with a warning on non-unified allocators.
+        bool zcSrc = false, zcM1 = false, zcM2 = false;
+        cv::UMat usrc  = toUMatZeroCopy(ctx.currentMat, zcSrc, ctx.verbose, "FISHEYE-UNDISTORT");
+        cv::UMat umap1 = toUMatZeroCopy(map1,           zcM1,  ctx.verbose, "FISHEYE-UNDISTORT");
+        cv::UMat umap2 = toUMatZeroCopy(map2,           zcM2,  ctx.verbose, "FISHEYE-UNDISTORT");
 
+        cv::UMat udst;
         cv::remap(usrc, udst, umap1, umap2,
                   cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar());
 
-        cv::Mat result;
-        udst.copyTo(result);
+        // getMat() on a USE_HOST_PTR UMat is zero-copy on ARM unified memory.
+        cv::Mat result = udst.getMat(cv::ACCESS_READ).clone();
 
         if (ctx.verbose)
-            std::cout << "[FISHEYE-UNDISTORT] GPU path (OpenCL remap): "
-                      << imgSize.width << "x" << imgSize.height << std::endl;
+            std::cout << "[FISHEYE-UNDISTORT] GPU remap " << imgSize.width << "x" << imgSize.height
+                      << " zero-copy=" << (zcSrc && zcM1 && zcM2 ? "yes" : "partial/no") << std::endl;
         return ExecutionResult::ok(result);
     } else {
         // ── CPU path: cv::fisheye::undistortImage ─────────────────────────────
-        if (useGpu && ctx.verbose)
-            std::cout << "[FISHEYE-UNDISTORT] use_gpu=true but OpenCL unavailable — using CPU" << std::endl;
+        if (useGpu)
+            std::cout << "[FISHEYE-UNDISTORT] WARNING: use_gpu=true but OpenCL unavailable — using CPU" << std::endl;
         cv::Mat result;
         cv::fisheye::undistortImage(ctx.currentMat, result, K, D, Knew, imgSize);
         return ExecutionResult::ok(result);

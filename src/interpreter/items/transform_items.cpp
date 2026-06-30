@@ -5,6 +5,28 @@
 
 namespace visionpipe {
 
+// ---------------------------------------------------------------------------
+// Zero-copy UMat helper — see stereo_items.cpp for full explanation.
+// On ARM unified-memory SoCs getUMat() wraps the CPU buffer with
+// CL_MEM_USE_HOST_PTR, costing nothing. Falls back to copyTo() + warning.
+// ---------------------------------------------------------------------------
+static cv::UMat toUMatZeroCopy(const cv::Mat& m, bool& zeroCopyUsed,
+                                bool verbose, const char* tag) {
+    try {
+        cv::UMat u = m.getUMat(cv::ACCESS_READ);
+        zeroCopyUsed = true;
+        return u;
+    } catch (const cv::Exception& e) {
+        zeroCopyUsed = false;
+        if (verbose)
+            std::cout << "[" << tag << "] Zero-copy unavailable (" << e.what()
+                      << ") — falling back to memcpy upload" << std::endl;
+        cv::UMat u;
+        m.copyTo(u);
+        return u;
+    }
+}
+
 void registerTransformItems(ItemRegistry& registry) {
     registry.add<ResizeItem>();
     registry.add<RotateItem>();
@@ -580,17 +602,25 @@ ExecutionResult RemapItem::execute(const std::vector<RuntimeValue>& args, Execut
     else if (borderS == "wrap")      border = cv::BORDER_WRAP;
 
     if (useGpu && cv::ocl::haveOpenCL()) {
-        // ── GPU path: upload src + maps to UMat, let OpenCV T-API dispatch to OpenCL
-        cv::UMat usrc, umap1, umap2, udst;
-        ctx.currentMat.copyTo(usrc);
-        map1.copyTo(umap1);
-        map2.copyTo(umap2);
+        // ── GPU path: zero-copy UMat → OpenCL T-API remap ──────────────────
+        // On ARM unified memory, getUMat() wraps the existing CPU buffer with
+        // CL_MEM_USE_HOST_PTR — zero bytes copied. The GPU reads the same
+        // physical pages directly. Falls back to copyTo() + warning on
+        // non-unified allocators (e.g. externally-mapped camera DMA buffers).
+        bool zcSrc = false, zcM1 = false, zcM2 = false;
+        cv::UMat usrc  = toUMatZeroCopy(ctx.currentMat, zcSrc, ctx.verbose, "REMAP");
+        cv::UMat umap1 = toUMatZeroCopy(map1,           zcM1,  ctx.verbose, "REMAP");
+        cv::UMat umap2 = toUMatZeroCopy(map2,           zcM2,  ctx.verbose, "REMAP");
+
+        cv::UMat udst;
         cv::remap(usrc, udst, umap1, umap2, interp, border);
-        cv::Mat result;
-        udst.copyTo(result);
+
+        // getMat() on a USE_HOST_PTR UMat is zero-copy on unified memory.
+        cv::Mat result = udst.getMat(cv::ACCESS_READ).clone();
+
         if (ctx.verbose)
-            std::cout << "[REMAP] GPU (OpenCL T-API): " << ctx.currentMat.cols
-                      << "x" << ctx.currentMat.rows << std::endl;
+            std::cout << "[REMAP] GPU " << ctx.currentMat.cols << "x" << ctx.currentMat.rows
+                      << " zero-copy=" << (zcSrc && zcM1 && zcM2 ? "yes" : "partial/no") << std::endl;
         return ExecutionResult::ok(result);
     } else {
         // ── CPU path
