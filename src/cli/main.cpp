@@ -20,6 +20,7 @@
 #include <csignal>
 #include <iomanip>
 #include <chrono>
+#include <algorithm>
 #include <opencv2/videoio/registry.hpp>
 
 #include "interpreter/runtime.h"
@@ -209,10 +210,10 @@ void printBanner() {
 
     // VISIONPIPE_VERSION should be provided by CMake (e.g. add_definitions(-DVISIONPIPE_VERSION=\"${PROJECT_VERSION}\"))
 #ifndef VISIONPIPE_VERSION
-#define VISIONPIPE_VERSION "v1.0.0"
+#define VISIONPIPE_VERSION "v1.16.0"
 #endif
 
-    std::cout << "  standard edition " << VISIONPIPE_VERSION << std::endl;
+    std::cout << " Turbo Eddition for ARMs " << VISIONPIPE_VERSION << std::endl;
 }
 
 void printUsage() {
@@ -228,7 +229,6 @@ Commands:
   validate <script>   Validate script syntax without executing
   params <pid>        Inspect / control a running pipeline's runtime params
   docs                Generate documentation for interpreter items
-  serve               Start documentation web server
   version             Show version information
   help                Show this help message
   execute [code]      Execute VisionPipe code directly
@@ -450,6 +450,28 @@ void createDirectory(const std::string& path) {
 }
 
 // ============================================================================
+// CLI argument value conversion helper
+// ============================================================================
+
+static RuntimeValue convertCliArg(const std::string& s, ValueType type) {
+    try {
+        switch (type) {
+            case ValueType::INTEGER: return RuntimeValue(static_cast<int64_t>(std::stoll(s)));
+            case ValueType::FLOAT:   return RuntimeValue(std::stod(s));
+            case ValueType::BOOLEAN: {
+                std::string lower = s;
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+                return RuntimeValue(lower == "true" || lower == "1" || lower == "yes");
+            }
+            case ValueType::STRING:
+            default: return RuntimeValue(s);
+        }
+    } catch (...) {
+        return RuntimeValue(s);
+    }
+}
+
+// ============================================================================
 // Command: run
 // ============================================================================
 
@@ -599,6 +621,29 @@ int cmdRun(const CLIOptions& opts) {
                     std::cout << "  inspect <var>              - Inspect a matrix variable (shape, data sample)" << std::endl;
                     std::cout << "  throughput                 - Show performance stats (throughput/latency)" << std::endl;
                     std::cout << "  quit, exit                 - Stop the pipeline and exit" << std::endl;
+
+                    // List @cli hooks registered in this script
+                    auto hookNames = runtime.interpreter().getCliHookNames();
+                    if (!hookNames.empty()) {
+                        std::cout << "\nRegistered CLI hooks (@cli):" << std::endl;
+                        for (const auto& name : hookNames) {
+                            auto h = runtime.interpreter().getCliHook(name);
+                            std::cout << "  " << name;
+                            if (h && !h->params.empty()) {
+                                std::cout << " [";
+                                for (size_t i = 0; i < h->params.size(); ++i) {
+                                    if (i > 0) std::cout << ", ";
+                                    std::cout << h->params[i].name << ": " << valueTypeToString(h->params[i].type);
+                                    if (h->params[i].defaultValue.has_value()) {
+                                        std::cout << " = " << (*h->params[i].defaultValue)->toString();
+                                    }
+                                }
+                                std::cout << "]";
+                            }
+                            std::cout << std::endl;
+                        }
+                        std::cout << "  help <hook>                - Show help for a specific @cli hook" << std::endl;
+                    }
                 } else if (cmd == "quit" || cmd == "exit" || cmd == "q") {
                     std::cout << "[VisionPipe] Stopping pipeline..." << std::endl;
                     runtime.stop();
@@ -692,7 +737,75 @@ int cmdRun(const CLIOptions& opts) {
                         }
                     }
                 } else {
-                    std::cout << "Unknown command: " << cmd << ". Type 'help' for available commands." << std::endl;
+                    // Try to match against @cli hooks registered in the script
+                    auto hook = runtime.interpreter().getCliHook(cmd);
+                    if (hook) {
+                        // Read remaining arguments from the command line
+                        std::map<std::string, std::string> hookArgs;
+                        std::string arg;
+                        while (iss >> arg) {
+                            // Support both --key=value and --key value
+                            if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+                                std::string key = arg.substr(2);
+                                size_t eq = key.find('=');
+                                if (eq != std::string::npos) {
+                                    hookArgs[key.substr(0, eq)] = key.substr(eq + 1);
+                                } else if (iss >> arg) {
+                                    hookArgs[key] = arg;
+                                }
+                            } else {
+                                hookArgs[arg] = "";  // bare positional arg
+                            }
+                        }
+
+                        // Build pipeline arguments from CLI hook params
+                        std::vector<RuntimeValue> args;
+                        for (const auto& cliParam : hook->params) {
+                            auto it = hookArgs.find(cliParam.name);
+                            if (it != hookArgs.end()) {
+                                args.push_back(convertCliArg(it->second, cliParam.type));
+                            } else if (cliParam.defaultValue.has_value()) {
+                                args.push_back(runtime.interpreter().evaluate(*cliParam.defaultValue));
+                            } else {
+                                args.push_back(RuntimeValue());
+                            }
+                        }
+
+                        std::cout << "[VisionPipe] Running hook: " << hook->commandName
+                                  << " -> pipeline: " << hook->pipelineName << std::endl;
+                        cv::Mat result = runtime.executePipeline(hook->pipelineName, args);
+                        (void)result;
+                    } else if (cmd == "help" && !hook) {
+                        // help <hook-name>?
+                        std::string hookName;
+                        iss >> hookName;
+                        auto helpHook = runtime.interpreter().getCliHook(hookName);
+                        if (helpHook) {
+                            std::cout << "Command: " << helpHook->commandName << std::endl;
+                            std::cout << "Pipeline: " << helpHook->pipelineName << std::endl;
+                            if (!helpHook->params.empty()) {
+                                std::cout << "\nParameters (all optional):" << std::endl;
+                                for (const auto& p : helpHook->params) {
+                                    std::cout << "  " << p.name << " <" << valueTypeToString(p.type) << ">";
+                                    if (p.defaultValue.has_value()) {
+                                        std::cout << "  (default: " << (*p.defaultValue)->toString() << ")";
+                                    }
+                                    std::cout << std::endl;
+                                }
+                            } else {
+                                std::cout << "\nNo parameters." << std::endl;
+                            }
+                            std::cout << "\nUsage: " << helpHook->commandName;
+                            for (const auto& p : helpHook->params) {
+                                std::cout << " --" << p.name << " <" << valueTypeToString(p.type) << ">";
+                            }
+                            std::cout << std::endl;
+                        } else {
+                            std::cout << "Unknown command: " << cmd << ". Type 'help' for available commands." << std::endl;
+                        }
+                    } else {
+                        std::cout << "Unknown command: " << cmd << ". Type 'help' for available commands." << std::endl;
+                    }
                 }
             }
             

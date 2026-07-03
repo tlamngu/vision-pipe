@@ -169,6 +169,17 @@ std::shared_ptr<Program> Parser::program() {
                 prog->globals.push_back(globalStatement());
             } else if (check(TokenType::KW_CONFIG)) {
                 prog->configs.push_back(configDeclaration());
+            } else if (check(TokenType::KW_CLI)) {
+                // @cli parses the annotation, then we delegate to
+                // pipelineDeclaration() for the actual pipeline body
+                auto hook = cliHookDeclaration();
+                auto pipeline = pipelineDeclaration();
+                prog->pipelines.push_back(pipeline);
+                hook->pipelineName = pipeline->name;
+                for (const auto& p : pipeline->parameters) {
+                    hook->pipelineParamNames.push_back(p.name);
+                }
+                prog->cliHooks.push_back(hook);
             } else if (check(TokenType::KW_PIPELINE)) {
                 prog->pipelines.push_back(pipelineDeclaration());
             } else if (check(TokenType::KW_PARAMS)) {
@@ -260,6 +271,54 @@ std::shared_ptr<ConfigDecl> Parser::configDeclaration() {
     
     consume(TokenType::KW_END, "Expected 'end' after config block");
     return config;
+}
+
+std::shared_ptr<CliHookDecl> Parser::cliHookDeclaration() {
+    auto hook = std::make_shared<CliHookDecl>();
+    hook->location = current().location;
+
+    consume(TokenType::KW_CLI, "Expected '@cli'");
+    Token cmdToken = consume(TokenType::IDENTIFIER, "Expected command name after @cli");
+    hook->commandName = cmdToken.asString();
+
+    // Optional parameters: [name: type = default, ...]
+    if (match(TokenType::LBRACKET)) {
+        while (!check(TokenType::RBRACKET) && !isAtEnd()) {
+            CliParam param;
+            param.location = current().location;
+
+            Token nameTok = consume(TokenType::IDENTIFIER, "Expected parameter name");
+            param.name = nameTok.asString();
+
+            // Optional :type
+            if (match(TokenType::OP_COLON)) {
+                Token typeTok = consume(TokenType::IDENTIFIER, "Expected type (int, float, string, bool)");
+                std::string tn = typeTok.asString();
+                if (tn == "int") param.type = ValueType::INTEGER;
+                else if (tn == "float") param.type = ValueType::FLOAT;
+                else if (tn == "string") param.type = ValueType::STRING;
+                else if (tn == "bool") param.type = ValueType::BOOLEAN;
+                else throw error("Unsupported CLI param type: " + tn + " (use int, float, string, bool)");
+            } else {
+                param.type = ValueType::STRING;  // default type
+            }
+
+            // Optional = default value
+            if (match(TokenType::OP_ASSIGN)) {
+                param.defaultValue = expression();
+            }
+
+            hook->params.push_back(std::move(param));
+            if (!match(TokenType::OP_COMMA)) break;
+        }
+        consume(TokenType::RBRACKET, "Expected ']' after @cli params");
+    }
+
+    // The pipeline declaration follows — it is parsed by the caller
+    // (program()) via pipelineDeclaration() so the pipeline body is
+    // fully parsed and registered.
+
+    return hook;
 }
 
 std::shared_ptr<PipelineDecl> Parser::pipelineDeclaration() {

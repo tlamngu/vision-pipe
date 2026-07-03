@@ -70,6 +70,7 @@ static_assert(sizeof(ShmThroughputSlot) == 128,
 //   [ShmArenaHeader : 128 B]
 //   [ShmSlotHeader[0..maxSlots-1] : maxSlots × 128 B]
 //   [ShmThroughputSlot[0..maxSlots-1] : maxSlots × 128 B]
+//   [ShmGlobalVarSlot[0..SHM_MAX_GLOBAL_VARS-1] : 64 × 128 B]
 //   [Buffer pool : maxSlots × 3 × bufferStride B]
 //
 // Buffer(slotIdx, bufIdx) = poolBase + (slotIdx * 3 + bufIdx) * bufferStride
@@ -95,11 +96,19 @@ struct ShmArena {
                 + maxSlots * sizeof(ShmSlotHeader);
         return reinterpret_cast<ShmThroughputSlot*>(p + i * sizeof(ShmThroughputSlot));
     }
+    ShmGlobalVarSlot* gvar(int i) const {
+        auto* p = static_cast<uint8_t*>(baseAddr)
+                + sizeof(ShmArenaHeader)
+                + maxSlots * sizeof(ShmSlotHeader)
+                + maxSlots * sizeof(ShmThroughputSlot);
+        return reinterpret_cast<ShmGlobalVarSlot*>(p + i * sizeof(ShmGlobalVarSlot));
+    }
     uint8_t* buf(int slotIdx, int bufIdx) const {
         auto* poolBase = static_cast<uint8_t*>(baseAddr)
                        + sizeof(ShmArenaHeader)
                        + maxSlots * sizeof(ShmSlotHeader)
-                       + maxSlots * sizeof(ShmThroughputSlot);
+                       + maxSlots * sizeof(ShmThroughputSlot)
+                       + SHM_MAX_GLOBAL_VARS * sizeof(ShmGlobalVarSlot);
         return poolBase + static_cast<size_t>(slotIdx * 3 + bufIdx) * bufferStride;
     }
 };
@@ -177,8 +186,9 @@ ShmArena* shmArenaCreate(int maxSlots, size_t maxFrameBytes) {
     size_t hdrBytes  = sizeof(ShmArenaHeader);
     size_t slotBytes = static_cast<size_t>(maxSlots) * sizeof(ShmSlotHeader);
     size_t tputBytes = static_cast<size_t>(maxSlots) * sizeof(ShmThroughputSlot);
+    size_t gvarBytes = SHM_MAX_GLOBAL_VARS * sizeof(ShmGlobalVarSlot);
     size_t poolBytes = static_cast<size_t>(maxSlots) * 3 * stride;
-    size_t totalSize = hdrBytes + slotBytes + tputBytes + poolBytes;
+    size_t totalSize = hdrBytes + slotBytes + tputBytes + gvarBytes + poolBytes;
 
     // Page-align.
     long pageSize = sysconf(_SC_PAGESIZE);
@@ -211,6 +221,9 @@ ShmArena* shmArenaCreate(int maxSlots, size_t maxFrameBytes) {
     for (int i = 0; i < maxSlots; i++) {
         new (arena->slot(i)) ShmSlotHeader{};
         new (arena->tput(i)) ShmThroughputSlot{};
+    }
+    for (int i = 0; i < SHM_MAX_GLOBAL_VARS; i++) {
+        new (arena->gvar(i)) ShmGlobalVarSlot{};
     }
 
     return arena;
@@ -392,6 +405,126 @@ void shmArenaRecordReadLatency(ShmArena* arena, const std::string& name) {
             std::chrono::steady_clock::now().time_since_epoch()).count());
     if (nowNs > writeNs)
         shmArenaRecordThroughput(arena, "ipc:" + name, nowNs - writeNs);
+}
+
+// ============================================================================
+// Global variable store
+// ============================================================================
+
+/// Helper: find an existing ready global-variable slot by name, or create one.
+static ShmGlobalVarSlot* findGlobalSlot(ShmArena* arena, const std::string& name,
+                                         bool create) {
+    for (int i = 0; i < SHM_MAX_GLOBAL_VARS; i++) {
+        auto* s = arena->gvar(i);
+        if (s->active.load(std::memory_order_acquire) == 2 &&
+            std::strncmp(s->name, name.c_str(), sizeof(s->name) - 1) == 0) {
+            return s;
+        }
+    }
+    if (!create) return nullptr;
+
+    for (int i = 0; i < SHM_MAX_GLOBAL_VARS; i++) {
+        auto* s = arena->gvar(i);
+        int32_t expected = 0;
+        if (s->active.compare_exchange_strong(expected, 1,
+                                              std::memory_order_acq_rel)) {
+            std::strncpy(s->name, name.c_str(), sizeof(s->name) - 1);
+            s->name[sizeof(s->name) - 1] = '\0';
+            s->active.store(2, std::memory_order_release);
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+bool shmArenaSetGlobalInt(ShmArena* arena, const std::string& name, int64_t val) {
+    if (!arena) return false;
+    auto* slot = findGlobalSlot(arena, name, /*create=*/true);
+    if (!slot) return false;
+    uint64_t s = slot->seq.fetch_add(1, std::memory_order_acquire);
+    // Wait if odd (write in progress from another writer) — rare.
+    if (s & 1) slot->seq.load(std::memory_order_acquire);
+    slot->type = ShmGlobalType::INT;
+    slot->value.i = val;
+    slot->seq.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool shmArenaSetGlobalFloat(ShmArena* arena, const std::string& name, double val) {
+    if (!arena) return false;
+    auto* slot = findGlobalSlot(arena, name, /*create=*/true);
+    if (!slot) return false;
+    uint64_t s = slot->seq.fetch_add(1, std::memory_order_acquire);
+    if (s & 1) slot->seq.load(std::memory_order_acquire);
+    slot->type = ShmGlobalType::FLOAT;
+    slot->value.f = val;
+    slot->seq.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool shmArenaSetGlobalBool(ShmArena* arena, const std::string& name, bool val) {
+    if (!arena) return false;
+    auto* slot = findGlobalSlot(arena, name, /*create=*/true);
+    if (!slot) return false;
+    uint64_t s = slot->seq.fetch_add(1, std::memory_order_acquire);
+    if (s & 1) slot->seq.load(std::memory_order_acquire);
+    slot->type = ShmGlobalType::BOOL;
+    slot->value.b = val;
+    slot->seq.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool shmArenaSetGlobalString(ShmArena* arena, const std::string& name,
+                              const std::string& val) {
+    if (!arena) return false;
+    auto* slot = findGlobalSlot(arena, name, /*create=*/true);
+    if (!slot) return false;
+    uint64_t s = slot->seq.fetch_add(1, std::memory_order_acquire);
+    if (s & 1) slot->seq.load(std::memory_order_acquire);
+    slot->type = ShmGlobalType::STRING;
+    std::strncpy(slot->strValue, val.c_str(), sizeof(slot->strValue) - 1);
+    slot->strValue[sizeof(slot->strValue) - 1] = '\0';
+    slot->seq.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool shmArenaGetGlobal(ShmArena* arena, const std::string& name,
+                        ShmGlobalType& outType,
+                        int64_t& outInt, double& outFloat, bool& outBool,
+                        std::string& outStr) {
+    if (!arena) return false;
+    auto* slot = findGlobalSlot(arena, name, /*create=*/false);
+    if (!slot) return false;
+
+    // Seq-lock read: retry if seq is odd or changed during read.
+    uint64_t s1, s2;
+    do {
+        s1 = slot->seq.load(std::memory_order_acquire);
+        if (s1 & 1) continue; // write in progress
+        outType = slot->type;
+        outInt  = slot->value.i;
+        outFloat = slot->value.f;
+        outBool = slot->value.b;
+        outStr  = std::string(slot->strValue);
+        s2 = slot->seq.load(std::memory_order_acquire);
+    } while (s1 != s2);
+    return true;
+}
+
+bool shmArenaHasGlobal(ShmArena* arena, const std::string& name) {
+    if (!arena) return false;
+    return findGlobalSlot(arena, name, /*create=*/false) != nullptr;
+}
+
+std::vector<std::string> shmArenaListGlobals(ShmArena* arena) {
+    std::vector<std::string> names;
+    if (!arena) return names;
+    for (int i = 0; i < SHM_MAX_GLOBAL_VARS; i++) {
+        auto* s = arena->gvar(i);
+        if (s->active.load(std::memory_order_acquire) == 2)
+            names.push_back(std::string(s->name));
+    }
+    return names;
 }
 
 } // namespace visionpipe

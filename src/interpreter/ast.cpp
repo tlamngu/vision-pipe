@@ -408,6 +408,33 @@ std::string ConfigDecl::toString(int ind) const {
     return oss.str();
 }
 
+std::string CliHookDecl::toString(int ind) const {
+    std::ostringstream oss;
+    oss << indent(ind) << "@cli " << commandName;
+    if (!params.empty()) {
+        oss << " [";
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << params[i].name << ": " << valueTypeToString(params[i].type);
+            if (params[i].defaultValue.has_value()) {
+                oss << " = " << (*params[i].defaultValue)->toString(0);
+            }
+        }
+        oss << "]";
+    }
+    oss << "\n" << indent(ind) << "pipeline " << pipelineName;
+    if (!pipelineParamNames.empty()) {
+        oss << "(";
+        for (size_t i = 0; i < pipelineParamNames.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << "let " << pipelineParamNames[i];
+        }
+        oss << ")";
+    }
+    oss << " ... end";
+    return oss.str();
+}
+
 std::string Program::toString(int ind) const {
     std::ostringstream oss;
     oss << indent(ind) << "Program(" << sourceFile << ") {\n";

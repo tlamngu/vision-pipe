@@ -153,6 +153,7 @@ private:
     std::shared_ptr<Statement> expressionStatement();
     std::shared_ptr<Statement> paramDeclStatement();   ///< params [ name:type = default, ... ]
     std::shared_ptr<Statement> onParamsStatement();    ///< on_params @name ... end
+    std::shared_ptr<CliHookDecl> cliHookDeclaration();  ///< @cli command [params] pipeline ... end
     
     // Expressions (precedence climbing)
     std::shared_ptr<Expression> expression();

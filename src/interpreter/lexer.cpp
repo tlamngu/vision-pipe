@@ -42,7 +42,8 @@ const std::unordered_map<std::string, TokenType> Lexer::_keywords = {
     {"false", TokenType::BOOLEAN_LITERAL},
     {"and", TokenType::OP_AND},
     {"or", TokenType::OP_OR},
-    {"not", TokenType::OP_NOT}
+    {"not", TokenType::OP_NOT},
+    {"@cli", TokenType::KW_CLI}
 };
 
 // ============================================================================
@@ -79,7 +80,7 @@ bool Token::asBool() const {
 }
 
 bool Token::isKeyword() const {
-    return type >= TokenType::KW_PIPELINE && type <= TokenType::KW_CONFIG;
+    return type >= TokenType::KW_PIPELINE && type <= TokenType::KW_CLI;
 }
 
 bool Token::isOperator() const {
@@ -125,6 +126,7 @@ std::string Token::typeToString(TokenType type) {
         case TokenType::KW_CONFIG:    return "CONFIG";
         case TokenType::KW_PARAMS:    return "PARAMS";
         case TokenType::KW_ON_PARAMS: return "ON_PARAMS";
+        case TokenType::KW_CLI:      return "CLI";
         case TokenType::OP_AT:        return "AT";
         case TokenType::OP_ARROW: return "ARROW";
         case TokenType::OP_PIPE: return "PIPE";
@@ -396,6 +398,11 @@ Token Lexer::scanToken() {
             std::string name;
             while (!isAtEnd() && (std::isalnum(current()) || current() == '_')) {
                 name += advance();
+            }
+            if (name == "cli") {
+                // Special case for @cli keyword
+                Token token(TokenType::KW_CLI, atLoc, "@" + name);
+                return token;
             }
             Token token(TokenType::OP_AT, atLoc, "@" + name);
             token.value = name;  // the identifier part (without @)

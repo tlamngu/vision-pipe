@@ -50,7 +50,8 @@ enum class TokenType {
     KW_CONFIG,          // config (configuration block)
     KW_PARAMS,          // params (runtime parameter declaration)
     KW_ON_PARAMS,       // on_params (runtime parameter change handler)
-    
+    KW_CLI,             // @cli (callable pipeline hook to cli declaration)
+
     // Operators
     OP_ARROW,           // -> (cache output)
     OP_PIPE,            // | (pipe operator, alternative chaining)

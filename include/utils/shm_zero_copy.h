@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <atomic>
 
 namespace visionpipe {
 
@@ -113,5 +114,72 @@ std::vector<ShmThroughputData> shmArenaReadThroughput(ShmArena* arena);
 /// Call this from the reader side (parent) after a successful shmArenaRead.
 /// The IPC latency rows appear in the throughput/latency table as fork:ipc:<name>.
 void shmArenaRecordReadLatency(ShmArena* arena, const std::string& name);
+
+// ============================================================================
+// Global variable store (shared across fork children via the arena)
+// ============================================================================
+
+/// Maximum number of named global variable slots in the arena.
+static constexpr int SHM_MAX_GLOBAL_VARS = 64;
+
+/// Maximum length of a global variable name.
+static constexpr int SHM_GLOBAL_NAME_MAX = 48;
+
+/// Maximum length of a string value stored in a global variable slot.
+static constexpr int SHM_GLOBAL_STRING_MAX = 256;
+
+/// Type tag for global variable values.
+enum class ShmGlobalType : int32_t {
+    NIL    = 0,
+    INT    = 1,
+    FLOAT  = 2,
+    BOOL   = 3,
+    STRING = 4,
+};
+
+/// One global-variable slot in the shared-memory arena.
+/// Written by any process, read by any process — lock-free via seq locks.
+/// Layout (pad to 512 B to avoid false sharing): 8+4+4+48+8+256 = 328 → pad to 512
+struct alignas(128) ShmGlobalVarSlot {
+    std::atomic<uint64_t> seq{0};          // writer bumps before & after write
+    std::atomic<int32_t>  active{0};       // 0=free, 1=initialising, 2=ready
+    ShmGlobalType         type{ShmGlobalType::NIL};
+    char                  name[SHM_GLOBAL_NAME_MAX]{};
+    union {
+        int64_t  i;
+        double   f;
+        bool     b;
+    } value{};
+    char                  strValue[SHM_GLOBAL_STRING_MAX]{};
+    char                  _pad[512 - 8 - 4 - 4 - 48 - 8 - 256];
+};
+static_assert(sizeof(ShmGlobalVarSlot) == 512,
+              "ShmGlobalVarSlot layout changed — update _pad size");
+
+/// Set a named global variable in the arena (int64).
+/// Creates the slot on first write.  Lock-free, multi-writer safe.
+bool shmArenaSetGlobalInt(ShmArena* arena, const std::string& name, int64_t val);
+
+/// Set a named global variable in the arena (double).
+bool shmArenaSetGlobalFloat(ShmArena* arena, const std::string& name, double val);
+
+/// Set a named global variable in the arena (bool).
+bool shmArenaSetGlobalBool(ShmArena* arena, const std::string& name, bool val);
+
+/// Set a named global variable in the arena (string).
+bool shmArenaSetGlobalString(ShmArena* arena, const std::string& name, const std::string& val);
+
+/// Read a named global variable from the arena.
+/// @return true if the slot exists and was read successfully.
+bool shmArenaGetGlobal(ShmArena* arena, const std::string& name,
+                       ShmGlobalType& outType,
+                       int64_t& outInt, double& outFloat, bool& outBool,
+                       std::string& outStr);
+
+/// Check whether a named global variable slot exists in the arena.
+bool shmArenaHasGlobal(ShmArena* arena, const std::string& name);
+
+/// List all active global variable names in the arena.
+std::vector<std::string> shmArenaListGlobals(ShmArena* arena);
 
 } // namespace visionpipe

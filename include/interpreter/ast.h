@@ -114,6 +114,7 @@ enum class ASTNodeType {
     // Declarations
     PIPELINE_DECL,
     CONFIG_DECL,
+    CLI_HOOK_DECL, // @cli hook declaration
     
     // Root
     PROGRAM
@@ -671,6 +672,28 @@ struct ConfigDecl : ASTNode {
     std::string toString(int ind = 0) const override;
 };
 
+/**
+ * @brief CLI hook declaration (@cli command [params])
+ * 
+ * @cli capture [camera: string = "/dev/video0", filename: string = "image.png"]
+ */
+struct CliParam {
+    std::string name;
+    ValueType type;          // int, float, string, bool
+    std::optional<std::shared_ptr<Expression>> defaultValue;
+    SourceLocation location;
+};
+
+struct CliHookDecl : ASTNode {
+    std::string commandName;                          // e.g., "capture"
+    std::vector<CliParam> params;                     // CLI parameters
+    std::string pipelineName;                         // The pipeline this hooks to
+    std::vector<std::string> pipelineParamNames;      // Which pipeline params to bind
+    
+    CliHookDecl() : ASTNode(ASTNodeType::CLI_HOOK_DECL) {}
+    std::string toString(int ind = 0) const override;
+};
+
 // ============================================================================
 // Program Root
 // ============================================================================
@@ -686,7 +709,8 @@ struct Program : ASTNode {
     std::vector<std::shared_ptr<ParamDeclStmt>> paramDecls;    ///< params [...] declarations
     std::vector<std::shared_ptr<OnParamsStmt>>  onParamsHandlers; ///< on_params @x ... end
     std::vector<std::shared_ptr<Statement>> topLevelStatements;  // exec_loop etc.
-    
+    std::vector<std::shared_ptr<CliHookDecl>> cliHooks;  // @cli declarations
+
     std::string sourceFile;
     
     Program() : ASTNode(ASTNodeType::PROGRAM) {}
@@ -767,6 +791,7 @@ public:
     // Declarations
     virtual void visit(PipelineDecl& node) = 0;
     virtual void visit(ConfigDecl& node) = 0;
+    virtual void visit(CliHookDecl& node) = 0;
     virtual void visit(Program& node) = 0;
 };
 

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <stack>
 #include <queue>
@@ -156,7 +157,26 @@ public:
     cv::Mat executePipeline(const std::string& name, 
                             const std::vector<RuntimeValue>& args = {},
                             const cv::Mat& input = cv::Mat());
-    
+
+    // =========================================================================
+    // CLI hook management
+    // =========================================================================
+
+    /**
+     * @brief Get a registered CLI hook by command name
+     */
+    std::shared_ptr<CliHookDecl> getCliHook(const std::string& name) const;
+
+    /**
+     * @brief Check if a CLI hook exists
+     */
+    bool hasCliHook(const std::string& name) const;
+
+    /**
+     * @brief Get all registered CLI hook names
+     */
+    std::vector<std::string> getCliHookNames() const;
+
     // =========================================================================
     // Cache access
     // =========================================================================
@@ -273,12 +293,21 @@ private:
     // Loaded programs and pipelines
     std::vector<std::shared_ptr<Program>> _loadedPrograms;
     std::unordered_map<std::string, std::shared_ptr<PipelineDecl>> _pipelines;
+
+    // CLI hooks (registered from @cli declarations)
+    std::unordered_map<std::string, std::shared_ptr<CliHookDecl>> _cliHooks;
     
     // Variable scope stack
     struct Scope {
         std::unordered_map<std::string, RuntimeValue> variables;
     };
     std::vector<Scope> _scopes;
+
+    // Names of global variables (declared with `global` at top-level or
+    // promoted with `global varname = expr` inside a pipeline).  Global
+    // variables are shared across threads and — when _shmArena is active
+    // (after exec_fork) — across processes via the shared-memory arena.
+    std::unordered_set<std::string> _globalVarNames;
     
     // Execution state
     bool _loopRunning = false;

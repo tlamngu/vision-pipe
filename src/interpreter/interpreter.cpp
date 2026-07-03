@@ -258,6 +258,31 @@ std::vector<std::string> Interpreter::getPipelineNames() const {
     return names;
 }
 
+// ============================================================================
+// CLI hook management
+// ============================================================================
+
+std::shared_ptr<CliHookDecl> Interpreter::getCliHook(const std::string& name) const {
+    auto it = _cliHooks.find(name);
+    if (it != _cliHooks.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+bool Interpreter::hasCliHook(const std::string& name) const {
+    return _cliHooks.count(name) > 0;
+}
+
+std::vector<std::string> Interpreter::getCliHookNames() const {
+    std::vector<std::string> names;
+    names.reserve(_cliHooks.size());
+    for (const auto& [name, _] : _cliHooks) {
+        names.push_back(name);
+    }
+    return names;
+}
+
 cv::Mat Interpreter::executePipeline(const std::string& name, 
                                       const std::vector<RuntimeValue>& args,
                                       const cv::Mat& input) {
@@ -278,6 +303,29 @@ void Interpreter::setVariable(const std::string& name, const RuntimeValue& value
         _scopes.push_back(Scope{});
     }
     _scopes.front().variables[name] = value;  // Global scope
+
+    // If this is a global variable and we have a shared-memory arena,
+    // also publish the value so fork children (or parent) can read it.
+    if (_globalVarNames.count(name) && _shmArena) {
+        switch (value.type) {
+            case BaseType::INT:
+                shmArenaSetGlobalInt(_shmArena, name, value.asInt());
+                break;
+            case BaseType::FLOAT:
+                shmArenaSetGlobalFloat(_shmArena, name, value.asNumber());
+                break;
+            case BaseType::BOOL:
+                shmArenaSetGlobalBool(_shmArena, name, value.asBool());
+                break;
+            case BaseType::STRING:
+                shmArenaSetGlobalString(_shmArena, name, value.asString());
+                break;
+            default:
+                // For complex types (Mat, array, dict), store string rep.
+                shmArenaSetGlobalString(_shmArena, name, value.asString());
+                break;
+        }
+    }
 }
 
 RuntimeValue Interpreter::getVariable(const std::string& name) const {
@@ -288,6 +336,27 @@ RuntimeValue Interpreter::getVariable(const std::string& name) const {
             return varIt->second;
         }
     }
+
+    // Fallback: if this is a global variable and we have a shared-memory
+    // arena (fork children), read the latest value from the arena.
+    // This allows fork children to see parent updates and vice versa.
+    if (_globalVarNames.count(name) && _shmArena) {
+        ShmGlobalType gtype;
+        int64_t       gi = 0;
+        double        gf = 0.0;
+        bool          gb = false;
+        std::string   gs;
+        if (shmArenaGetGlobal(_shmArena, name, gtype, gi, gf, gb, gs)) {
+            switch (gtype) {
+                case ShmGlobalType::INT:    return RuntimeValue(gi);
+                case ShmGlobalType::FLOAT:  return RuntimeValue(gf);
+                case ShmGlobalType::BOOL:   return RuntimeValue(gb);
+                case ShmGlobalType::STRING: return RuntimeValue(gs);
+                default: break;
+            }
+        }
+    }
+
     return RuntimeValue();
 }
 
@@ -296,6 +365,10 @@ bool Interpreter::hasVariable(const std::string& name) const {
         if (scope.variables.count(name) > 0) {
             return true;
         }
+    }
+    // Check shared-memory arena for global variables.
+    if (_globalVarNames.count(name) && _shmArena) {
+        return shmArenaHasGlobal(_shmArena, name);
     }
     return false;
 }
@@ -308,6 +381,7 @@ void Interpreter::reset() {
     _cacheManager.clearGlobal();
     _pipelines.clear();
     _loadedPrograms.clear();
+    _globalVarNames.clear();
     _scopes.clear();
     _scopes.push_back(Scope{});
     _loopRunning = false;
@@ -441,12 +515,18 @@ void Interpreter::registerPipelines(std::shared_ptr<Program> program) {
         _pipelines[pipeline->name] = pipeline;
     }
     
+    // Register CLI hooks
+    for (const auto& hook : program->cliHooks) {
+        _cliHooks[hook->commandName] = hook;
+    }
+    
     // Register global variables
     for (const auto& global : program->globals) {
         RuntimeValue value;
         if (global->initialValue.has_value()) {
             value = evaluate(*global->initialValue);
         }
+        _globalVarNames.insert(global->cacheId);
         setVariable(global->cacheId, value);
     }
 
@@ -579,6 +659,8 @@ void Interpreter::initSyncWorkers(const std::vector<std::string>& names,
         w.interp->_hasForkChildren = _hasForkChildren;
         w.interp->_cacheManager.setHasForkChildren(_hasForkChildren);
         w.interp->_cacheManager.setShmArena(_shmArena);
+        w.interp->_shmArena = _shmArena;
+        w.interp->_globalVarNames = _globalVarNames;
 
         w.interp->_scopes.clear();
         w.interp->_scopes.push_back(_scopes.empty() ? Scope{} : _scopes.front());
@@ -697,6 +779,8 @@ void Interpreter::initMultiWorkers(const std::vector<std::string>& names,
         w.interp->_hasForkChildren = _hasForkChildren;
         w.interp->_cacheManager.setHasForkChildren(_hasForkChildren);
         w.interp->_cacheManager.setShmArena(_shmArena);
+        w.interp->_shmArena = _shmArena;
+        w.interp->_globalVarNames = _globalVarNames;
 
         // Seed the worker's global scope from the parent so that top-level
         // 'global' variable declarations (e.g. movement_matrix) and their
@@ -752,6 +836,14 @@ void Interpreter::resetWorkerState(Interpreter& worker, const cv::Mat& inputMat,
     // e.g. if the parent's global store was rebuilt).
     worker._cacheManager.replaceGlobalData(sharedGlobal);
     worker._context.cacheManager = &worker._cacheManager;
+
+    // Propagate shared-memory arena and fork-child state so that global
+    // variables are visible across workers via the arena read-back path.
+    worker._shmArena = _shmArena;
+    worker._hasForkChildren = _hasForkChildren;
+    worker._cacheManager.setHasForkChildren(_hasForkChildren);
+    worker._cacheManager.setShmArena(_shmArena);
+    worker._globalVarNames = _globalVarNames;
 
     // Seed the worker's global scope from the parent interpreter so that
     // top-level 'global' declarations and their latest values (e.g. the
@@ -881,9 +973,18 @@ void Interpreter::execExecMulti(ExecMultiStmt* stmt) {
             if (!w.interp->_scopes.empty()) {
                 for (auto& [name, val] : w.interp->_scopes.front().variables) {
                     if (!val.isVoid()) {
-                        _scopes.front().variables[name] = val;
+                        // Use setVariable so global vars also sync to arena.
+                        if (_globalVarNames.count(name)) {
+                            setVariable(name, val);
+                        } else {
+                            _scopes.front().variables[name] = val;
+                        }
                     }
                 }
+            }
+            // Merge global var names from worker.
+            for (const auto& gname : w.interp->_globalVarNames) {
+                _globalVarNames.insert(gname);
             }
         }
     }
@@ -1007,9 +1108,16 @@ void Interpreter::execExecSync(ExecSyncStmt* stmt) {
             if (!w.interp->_scopes.empty()) {
                 for (auto& [name, val] : w.interp->_scopes.front().variables) {
                     if (!val.isVoid()) {
-                        _scopes.front().variables[name] = val;
+                        if (_globalVarNames.count(name)) {
+                            setVariable(name, val);
+                        } else {
+                            _scopes.front().variables[name] = val;
+                        }
                     }
                 }
+            }
+            for (const auto& gname : w.interp->_globalVarNames) {
+                _globalVarNames.insert(gname);
             }
         }
     }
@@ -1188,6 +1296,14 @@ void Interpreter::execExecInterval(ExecIntervalStmt* stmt) {
     worker->interp->_hasForkChildren = _hasForkChildren;
     worker->interp->_cacheManager.setHasForkChildren(_hasForkChildren);
     worker->interp->_cacheManager.setShmArena(_shmArena);
+    worker->interp->_shmArena = _shmArena;
+
+    // Copy parent's global variables into the child's scope so global
+    // variables are visible inside exec_interval / exec_interval_multi.
+    worker->interp->_globalVarNames = _globalVarNames;
+    if (!_scopes.empty()) {
+        worker->interp->_scopes.emplace_back(_scopes.front());
+    }
 
     auto* interpPtr   = worker->interp.get();
     std::string pname = name;
@@ -1204,8 +1320,15 @@ void Interpreter::execExecInterval(ExecIntervalStmt* stmt) {
 
             try {
                 interpPtr->_context.reset();
-                interpPtr->_scopes.clear();
-                interpPtr->_scopes.emplace_back();
+                // Preserve the global scope (front) across iterations so
+                // global variables survive the per-frame reset.
+                if (!interpPtr->_scopes.empty()) {
+                    auto globalScope = std::move(interpPtr->_scopes.front());
+                    interpPtr->_scopes.clear();
+                    interpPtr->_scopes.push_back(std::move(globalScope));
+                } else {
+                    interpPtr->_scopes.emplace_back();
+                }
                 interpPtr->executePipeline(pname, args, interpPtr->_context.currentMat);
             } catch (const std::exception& e) {
                 std::cerr << "[exec_interval] Error in pipeline '"
@@ -1282,7 +1405,12 @@ void Interpreter::execExecIntervalMulti(ExecIntervalMultiStmt* stmt) {
     // Capture the shared_ptr so the IntervalWorker outlives the thread
     // even if the map is cleared (safe detach — see execExecInterval).
     worker->workerThread = std::thread([workerShared = worker, names, pipelinesCopy, registryCopy,
-                                  sharedGlobal, intervalMs, thrTblCopy, cfg = _config]() mutable {
+                                  sharedGlobal, intervalMs, thrTblCopy, cfg = _config,
+                                  globalVarNames = _globalVarNames,
+                                  globalScope = _scopes.empty() ? Scope{} : _scopes.front(),
+                                  paramStore = _paramStore,
+                                  shmArena = _shmArena,
+                                  hasForkChildren = _hasForkChildren]() mutable {
         auto* workerPtr = workerShared.get();
         using namespace std::chrono;
         while (!workerPtr->stop.load(std::memory_order_acquire)) {
@@ -1293,13 +1421,22 @@ void Interpreter::execExecIntervalMulti(ExecIntervalMultiStmt* stmt) {
             threads.reserve(names.size());
             for (const auto& pname : names) {
                 threads.emplace_back([&pname, &pipelinesCopy, &registryCopy,
-                                      &sharedGlobal, &thrTblCopy, &cfg]() {
+                                      &sharedGlobal, &thrTblCopy, &cfg,
+                                      &globalVarNames, &globalScope,
+                                      &paramStore, shmArena, hasForkChildren]() {
                     Interpreter child(cfg);
                     child._pipelines = pipelinesCopy;
                     child._registry  = registryCopy;
                     if (thrTblCopy) child._throughputTable = thrTblCopy;
                     child._cacheManager.replaceGlobalData(sharedGlobal);
                     child._context.cacheManager = &child._cacheManager;
+                    child._globalVarNames = globalVarNames;
+                    child._scopes.push_back(globalScope);
+                    if (paramStore) child._paramStore = paramStore;
+                    child._shmArena = shmArena;
+                    child._hasForkChildren = hasForkChildren;
+                    child._cacheManager.setHasForkChildren(hasForkChildren);
+                    child._cacheManager.setShmArena(shmArena);
                     try {
                         child.executePipeline(pname, {}, {});
                     } catch (const std::exception& e) {
@@ -1978,8 +2115,54 @@ void Interpreter::execGlobalPromote(GlobalStmt* stmt) {
         // global (front) scope so the value is visible across all subsequent
         // pipeline calls on this interpreter, and is picked up by the parent
         // interpreter's scope-merge after exec_multi completes.
+        _globalVarNames.insert(stmt->cacheId);
         RuntimeValue value = evalExpression(stmt->initialValue->get());
         setVariable(stmt->cacheId, value);
+        return;
+    }
+
+    // global varname  (no '= expr') — "pull" a global variable into local scope.
+    // This is an explicit declaration of intent: the pipeline reads the current
+    // value from the global scope (or shared-memory arena, for cross-process
+    // sharing) and installs it as a local variable so that subsequent plain
+    // reads/writes (without @) resolve correctly.  This is the recommended way
+    // to use global variables inside exec_interval / exec_multi workers because
+    // those workers do not inherit the full scope stack.
+    if (!stmt->cacheId.empty() && (stmt->cacheId[0] != '"' || stmt->cacheId.back() != '"')) {
+        // It's an identifier, not a quoted string — pull global var.
+        _globalVarNames.insert(stmt->cacheId);
+        RuntimeValue val;
+        bool found = false;
+
+        // 1) Try in-process scope first
+        if (hasVariable(stmt->cacheId)) {
+            val = getVariable(stmt->cacheId);
+            found = true;
+        }
+        // 2) Try shared-memory arena (for cross-process globals)
+        if (!found && _shmArena && shmArenaHasGlobal(_shmArena, stmt->cacheId)) {
+            ShmGlobalType gt;
+            int64_t  outInt = 0;
+            double   outFloat = 0;
+            bool     outBool = false;
+            std::string outStr;
+            if (shmArenaGetGlobal(_shmArena, stmt->cacheId, gt, outInt, outFloat, outBool, outStr)) {
+                switch (gt) {
+                    case ShmGlobalType::INT:    val = RuntimeValue(outInt); break;
+                    case ShmGlobalType::FLOAT:  val = RuntimeValue(outFloat); break;
+                    case ShmGlobalType::BOOL:   val = RuntimeValue(outBool); break;
+                    case ShmGlobalType::STRING: val = RuntimeValue(outStr); break;
+                    default: break;
+                }
+                found = true;
+            }
+        }
+
+        if (found) {
+            setLocalVariable(stmt->cacheId, val);
+        } else if (_config.strictMode) {
+            reportError("Global variable not found: " + stmt->cacheId, stmt->location);
+        }
         return;
     }
 
@@ -2272,7 +2455,36 @@ RuntimeValue Interpreter::evalBinary(BinaryExpr* expr) {
     if (expr->op == TokenType::OP_ASSIGN) {
         RuntimeValue right = evalExpression(expr->right.get());
         if (auto* ident = dynamic_cast<IdentifierExpr*>(expr->left.get())) {
+            // Check if this is a runtime parameter assignment.
+            // If the name is a declared parameter, update the ParameterStore
+            // so that @param references and TCP clients see the change.
+            if (_paramStore && _paramStore->isDeclared(ident->name)) {
+                ParamValue pv;
+                switch (right.type) {
+                    case BaseType::INT:    pv = ParamValue(right.asInt()); break;
+                    case BaseType::FLOAT:  pv = ParamValue(right.asNumber()); break;
+                    case BaseType::BOOL:   pv = ParamValue(right.asBool()); break;
+                    case BaseType::STRING: pv = ParamValue(right.asString()); break;
+                    default:               pv = ParamValue(right.asString()); break;
+                }
+                _paramStore->set(ident->name, pv);
+            }
             setLocalVariable(ident->name, right);
+            return right;
+        }
+        if (auto* paramRef = dynamic_cast<ParamRefExpr*>(expr->left.get())) {
+            // @param = value  — write through to the runtime parameter store.
+            if (_paramStore) {
+                ParamValue pv;
+                switch (right.type) {
+                    case BaseType::INT:    pv = ParamValue(right.asInt()); break;
+                    case BaseType::FLOAT:  pv = ParamValue(right.asNumber()); break;
+                    case BaseType::BOOL:   pv = ParamValue(right.asBool()); break;
+                    case BaseType::STRING: pv = ParamValue(right.asString()); break;
+                    default:               pv = ParamValue(right.asString()); break;
+                }
+                _paramStore->set(paramRef->paramName, pv);
+            }
             return right;
         }
         if (auto* sub = dynamic_cast<SubscriptExpr*>(expr->left.get())) {

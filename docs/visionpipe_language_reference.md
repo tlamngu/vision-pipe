@@ -26,8 +26,10 @@
 16. [Config Blocks](#16-config-blocks)
 17. [Debugging](#17-debugging)
 18. [Program Structure](#18-program-structure)
-19. [Common Patterns and Idioms](#19-common-patterns-and-idioms)
-20. [Common Mistakes and Pitfalls](#20-common-mistakes-and-pitfalls)
+18. [Delay, Timing, and Pausing](#18-delay-timing-and-pausing)
+19. [Program Structure](#19-program-structure)
+20. [Common Patterns and Idioms](#20-common-patterns-and-idioms)
+21. [Common Mistakes and Pitfalls](#21-common-mistakes-and-pitfalls)
 
 ---
 
@@ -1787,7 +1789,185 @@ When launched with `--throughput` or `--latency` flags, a background thread peri
 
 ---
 
-## 18. Program Structure
+## 18. Delay, Timing, and Pausing
+
+VisionPipe provides several built-in items for introducing delays, measuring elapsed time, and synchronizing pipeline execution.
+
+### 18.1 `delay_ms(ms)` — Millisecond Sleep
+
+Sleeps the **current execution thread** for a specified number of milliseconds. The current Mat is unchanged.
+
+```vsp
+delay_ms(100)      # Sleep for 100 milliseconds
+delay_ms(500.5)    # Fractional milliseconds supported (takes FLOAT)
+```
+
+**Parameters:**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `ms` | `FLOAT` | Yes | Delay duration in milliseconds |
+
+**Category:** `control`  
+**Tags:** `control`, `delay`, `sleep`, `realtime`
+
+**Use cases:**
+- Let a camera settle after configuration before capturing
+- Throttle a pipeline that runs faster than needed
+- Insert a brief pause between camera property changes
+
+```vsp
+pipeline init_camera(let device_id)
+    libcam_setup(device_id, 1920, 1080, "SRGGB8", 30, "Viewfinder")
+    delay_ms(200)          # Let camera pipeline stabilize
+    video_cap(device_id)
+    global_cache("first_frame")
+end
+```
+
+> **Important:** `delay_ms` blocks only the thread it runs on. In `exec_multi`, other worker pipelines continue unaffected. In the main `exec_loop` thread, the entire processing loop pauses for the duration.
+
+### 18.2 `delay_us(us)` — Microsecond Sleep
+
+Sleeps the **current execution thread** for a specified number of microseconds. Useful for fine-grained timing control.
+
+```vsp
+delay_us(800)      # Sleep for 800 microseconds
+delay_us(50)       # Sleep for 50 microseconds
+delay_us(16666)    # ~1 frame at 60 FPS
+```
+
+**Parameters:**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `us` | `FLOAT` | Yes | Delay duration in microseconds |
+
+**Category:** `control`  
+**Tags:** `control`, `delay`, `sleep`, `realtime`
+
+```vsp
+pipeline trigger_capture
+    libcam_prop(0, "ExposureTime", 5000)
+    delay_us(500)          # Microsecond-precision wait for exposure to apply
+    video_cap(0)
+    global_cache("exposed_frame")
+end
+```
+
+### 18.3 `wait_key([delay])` — Wait for Keypress with Timeout
+
+Waits for a key press on any OpenCV window for up to `delay` milliseconds. Returns the **key code** as an integer. The current Mat is unchanged.
+
+```vsp
+key = wait_key(30)    # Wait up to 30ms, return key or -1 if timeout
+key = wait_key(0)     # Wait indefinitely for a key
+key = wait_key()      # Same as wait_key(0)
+```
+
+**Parameters:**
+
+| Param | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `delay` | `INT` | No | `0` | Maximum wait in milliseconds. `0` = wait forever |
+
+**Returns:** `INT` — ASCII/Unicode key code, or `-1` if timeout elapsed.
+
+**Category:** `display`  
+**Tags:** `display`, `keyboard`, `input`
+
+**Common key codes:**
+
+| Key | Code |
+|---|---|
+| ESC | `27` |
+| Space | `32` |
+| Enter | `13` |
+| `q` | `113` |
+| `Q` | `81` |
+
+**Note:** `wait_key` requires an OpenCV window to be open (created via `named_window()` or `imshow()`). Without a window, it returns immediately with no effect.
+
+```vsp
+pipeline interactive_viewer
+    video_cap(0)
+    imshow("Camera")
+    key = wait_key(30)
+    if key == 27         # ESC
+        break
+    end
+    if key == 113        # 'q'
+        break
+    end
+    if key == 32         # Space
+        imwrite("snapshot.jpg")
+        log "Snapshot saved"
+    end
+end
+exec_loop interactive_viewer
+```
+
+### 18.4 Combining Delays with `@cli` Hooks
+
+`delay_ms` and `wait_key` are especially useful in interactive `@cli` hook pipelines:
+
+```vsp
+@cli snapshot [device: string = "/dev/video0", filename: string = "snapshot.jpg"]
+pipeline take_snapshot(let device, let filename)
+    video_cap(device)
+    delay_ms(100)          # Let camera settle
+    imwrite(filename)
+end
+
+@cli preview [device: string = "/dev/video0"]
+pipeline live_preview(let device)
+    exec_loop preview_loop
+end
+
+pipeline preview_loop
+    video_cap(0)
+    imshow("Live Preview")
+    key = wait_key(30)     # ~33 FPS, exit on keypress
+    if key == 27
+        break
+    end
+end
+```
+
+### 18.5 Time Utilities
+
+VisionPipe also provides several time-query items:
+
+| Function | Returns | Description |
+|---|---|---|
+| `get_time_ns()` | `FLOAT` (int64) | Current system time in nanoseconds since epoch |
+| `get_time_ms()` | `FLOAT` (int64) | Current system time in milliseconds since epoch |
+| `get_sync_time()` | `FLOAT` (int64) | FrameSync block start timestamp in ns (0 if not in a sync block) |
+| `get_fps()` | `FLOAT` | Estimated current frames-per-second of the camera source |
+
+```vsp
+# Measure pipeline execution time
+t0 = get_time_ns()
+exec_seq heavy_processing
+t1 = get_time_ns()
+elapsed_us = (t1 - t0) / 1000.0
+log "Processing took {elapsed_us} us"
+```
+
+### 18.6 When to Use Which
+
+| Scenario | Use |
+|---|---|
+| Pause between frames in a loop | `wait_key(ms)` (also handles input) |
+| Camera settle time | `delay_ms(ms)` |
+| Precise inter-step timing | `delay_us(us)` |
+| Interactive exit on keypress | `wait_key()` + `if key == 27 ... break` |
+| Performance profiling | `get_time_ns()` / `get_time_ms()` |
+| Frame-rate throttling | `exec_interval` (for background loops) or `wait_key(ms)` in main loop |
+
+---
+
+## 19. Program Structure
 
 A VisionPipe program file consists of (conventional order shown):
 
@@ -1799,7 +1979,7 @@ A VisionPipe program file consists of (conventional order shown):
 6. `on_params` handlers
 7. Top-level execution statements (`exec_seq`, `exec_loop`, `exec_fork`, `exec_interval`, etc.)
 
-### 18.1 Execution Order
+### 19.1 Execution Order
 
 Top-level execution statements run in the order they appear, after all pipelines are registered. Pipelines are registered in a first pass, so you can call a pipeline from `exec_seq` even if it is declared after the `exec_seq` statement in the file.
 
@@ -1824,7 +2004,7 @@ pipeline main
 end
 ```
 
-### 18.2 Entry Point Convention
+### 19.2 Entry Point Convention
 
 There is no mandatory entry point name. However, naming the main processing pipeline `main`, the initialization pipeline `setup`, and the teardown pipeline `shutdown` is a strong community convention.
 
@@ -1836,9 +2016,9 @@ exec_seq shutdown
 
 ---
 
-## 19. Common Patterns and Idioms
+## 20. Common Patterns and Idioms
 
-### 19.1 Single-Camera Loop
+### 20.1 Single-Camera Loop
 
 ```
 pipeline main
@@ -1854,7 +2034,7 @@ end
 exec_loop main
 ```
 
-### 19.2 Setup, Loop, Shutdown
+### 20.2 Setup, Loop, Shutdown
 
 ```
 pipeline setup
@@ -1882,7 +2062,7 @@ exec_loop main
 exec_seq shutdown
 ```
 
-### 19.3 Global Cache for Cross-Pipeline Frame Sharing
+### 20.3 Global Cache for Cross-Pipeline Frame Sharing
 
 ```
 pipeline capture
@@ -1916,7 +2096,7 @@ end
 exec_loop main
 ```
 
-### 19.4 Dual-Camera Parallel Capture with exec_multi
+### 20.4 Dual-Camera Parallel Capture with exec_multi
 
 ```
 pipeline cap_l
@@ -1953,7 +2133,7 @@ end
 exec_loop main
 ```
 
-### 19.5 Background AE Loop with exec_interval
+### 20.5 Background AE Loop with exec_interval
 
 ```
 pipeline auto_exposure
@@ -1981,7 +2161,7 @@ exec_interval auto_exposure 50
 exec_loop main
 ```
 
-### 19.6 Parameterized Pipelines for Reusable Filters
+### 20.6 Parameterized Pipelines for Reusable Filters
 
 ```
 pipeline filter_blur(let blur_size)
@@ -2020,7 +2200,7 @@ pipeline main
 end
 ```
 
-### 19.7 Process-Based Dual Camera with exec_fork
+### 20.7 Process-Based Dual Camera with exec_fork
 
 ```
 pipeline setup
@@ -2066,7 +2246,7 @@ exec_fork capture_right
 exec_loop main
 ```
 
-### 19.8 Runtime Parameters with Event Handlers
+### 20.8 Runtime Parameters with Event Handlers
 
 ```
 params [
@@ -2102,9 +2282,9 @@ exec_loop process
 
 ---
 
-## 20. Common Mistakes and Pitfalls
+## 21. Common Mistakes and Pitfalls
 
-### 20.1 Forgetting end
+### 21.1 Forgetting end
 
 Every `pipeline`, `if`, `while`, and `on_params` block must be closed with `end`. Missing `end` causes a parse error.
 
@@ -2122,7 +2302,7 @@ pipeline main
 end
 ```
 
-### 20.2 Using exec_fork After exec_loop
+### 21.2 Using exec_fork After exec_loop
 
 Forking after threads have been created (e.g., by `exec_multi` inside `exec_loop`) is unsafe.
 
@@ -2138,7 +2318,7 @@ exec_fork capture_right
 exec_loop main
 ```
 
-### 20.3 Missing params Declaration for @name
+### 21.3 Missing params Declaration for @name
 
 Using `@name` without a `params [...]` declaration is a runtime error.
 
@@ -2156,7 +2336,7 @@ pipeline process
 end
 ```
 
-### 20.4 Reading Local Cache Across Pipelines
+### 21.4 Reading Local Cache Across Pipelines
 
 Local cache entries are destroyed when the pipeline returns. They cannot be read by other pipelines.
 
@@ -2182,7 +2362,7 @@ pipeline consume
 end
 ```
 
-### 20.5 Tight Spinning Without wait_key or sleep
+### 21.5 Tight Spinning Without wait_key or sleep
 
 An `exec_loop` without any delay saturates one CPU core.
 
@@ -2204,7 +2384,7 @@ end
 exec_loop main
 ```
 
-### 20.6 Data Race When Two Workers Write the Same Global Cache Key
+### 21.6 Data Race When Two Workers Write the Same Global Cache Key
 
 If two worker pipelines in `exec_multi` both write to the same global cache slot, there is a data race on that slot.
 
@@ -2234,7 +2414,7 @@ pipeline worker_b
 end
 ```
 
-### 20.7 Calling exec_loop Inside a Pipeline (Infinite Nesting)
+### 21.7 Calling exec_loop Inside a Pipeline (Infinite Nesting)
 
 `exec_loop` inside a pipeline body runs until `break`. If it never breaks, the outer pipeline never returns.
 
@@ -2251,7 +2431,7 @@ exec_seq setup
 exec_loop capture
 ```
 
-### 20.8 Division Without Checking for Zero
+### 21.8 Division Without Checking for Zero
 
 Division by zero is a runtime error.
 
@@ -2267,7 +2447,7 @@ else
 end
 ```
 
-### 20.9 Pipeline Name Collision With Built-in Items
+### 21.9 Pipeline Name Collision With Built-in Items
 
 If you name a pipeline the same as a built-in item, the pipeline takes precedence. Built-in calls with that name will call your pipeline instead.
 
@@ -2287,7 +2467,7 @@ pipeline my_resize
 end
 ```
 
-### 20.10 Missing exec_loop / exec_seq at the End of File
+### 21.10 Missing exec_loop / exec_seq at the End of File
 
 If you define pipelines but forget to add an entry point, the script produces no output.
 
