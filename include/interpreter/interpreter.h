@@ -206,6 +206,11 @@ public:
      */
     bool hasVariable(const std::string& name) const;
 
+    /**
+     * @brief Get list of all currently defined variable names
+     */
+    std::vector<std::string> getVariableNames() const;
+
     // =========================================================================
     // Runtime parameter store
     // =========================================================================

@@ -21,6 +21,19 @@
 #include <iomanip>
 #include <chrono>
 #include <algorithm>
+#include <mutex>
+#include <atomic>
+#include <functional>
+
+#if defined(__linux__) || defined(__APPLE__)
+  #define REPL_CON_SUPPORTED 1
+  #include <termios.h>
+  #include <unistd.h>
+  #include <sys/select.h>
+#else
+  #define REPL_CON_SUPPORTED 0
+#endif
+
 #include <opencv2/videoio/registry.hpp>
 
 #include "interpreter/runtime.h"
@@ -47,6 +60,13 @@
 #include <thread>
 
 using namespace visionpipe;
+
+// ============================================================================
+// Global state
+// ============================================================================
+static std::atomic<bool> g_running{true};
+static std::atomic<bool> g_paused{false};
+static Runtime* g_runtime = nullptr;  // Set before signal registration
 
 static void inspectMat(const std::string& name, const cv::Mat& mat) {
     if (mat.empty()) {
@@ -137,13 +157,397 @@ static std::string escapeWireString(const std::string& input) {
     return out;
 }
 
-// ============================================================================
-// Global state
-// ============================================================================
+#if REPL_CON_SUPPORTED
 
-static std::atomic<bool> g_running{true};
-static std::atomic<bool> g_paused{false};
-static Runtime* g_runtime = nullptr;  // Set before signal registration
+class REPLConsole;
+
+class REPLStreambuf : public std::streambuf {
+public:
+    REPLStreambuf(std::ostream& stream, REPLConsole* console, bool isStderr)
+        : m_stream(stream), m_console(console), m_isStderr(isStderr) {
+        m_oldBuf = m_stream.rdbuf(this);
+    }
+    
+    ~REPLStreambuf() {
+        m_stream.rdbuf(m_oldBuf);
+    }
+    
+    std::streambuf* oldBuf() const { return m_oldBuf; }
+
+protected:
+    int overflow(int c) override;
+    std::streamsize xsputn(const char* s, std::streamsize n) override;
+    int sync() override;
+
+private:
+    std::ostream& m_stream;
+    REPLConsole* m_console;
+    bool m_isStderr;
+    std::streambuf* m_oldBuf;
+    std::string m_buffer;
+};
+
+class REPLConsole {
+public:
+    REPLConsole(Runtime& runtime, std::atomic<bool>& runFinished,
+                std::function<void(const std::string&)> commandExecutor)
+        : m_runtime(&runtime), m_runFinished(&runFinished), m_commandExecutor(commandExecutor) {
+        m_prompt = "visionpipe> ";
+        m_cursorPos = 0;
+        m_historyIndex = 0;
+        m_isExecutingCommand = false;
+        m_originalStdoutBuf = std::cout.rdbuf();
+        m_originalStderrBuf = std::cerr.rdbuf();
+        loadHistory();
+    }
+    
+    ~REPLConsole() {}
+    
+    void handleLogOutput(const std::string& logLine, std::streambuf* destBuf) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_isExecutingCommand) {
+            destBuf->sputn(logLine.c_str(), logLine.length());
+        } else {
+            destBuf->sputn("\r\x1b[2K", 6);
+            destBuf->sputn(logLine.c_str(), logLine.length());
+            std::string out = m_prompt + m_input;
+            int col = m_prompt.length() + m_cursorPos + 1;
+            out += "\r\x1b[" + std::to_string(col) + "G";
+            destBuf->sputn(out.c_str(), out.length());
+        }
+    }
+    
+    void run() {
+        if (!isatty(STDIN_FILENO)) {
+            std::string line;
+            while (!m_runFinished->load() && g_running.load()) {
+                std::cout << m_prompt << std::flush;
+                if (!std::getline(std::cin, line)) break;
+                if (line.empty()) continue;
+                m_isExecutingCommand = true;
+                m_commandExecutor(line);
+                m_isExecutingCommand = false;
+            }
+            return;
+        }
+        
+        struct termios orig_termios;
+        tcgetattr(STDIN_FILENO, &orig_termios);
+        
+        struct termios raw = orig_termios;
+        raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
+        raw.c_iflag &= ~(IXON | ICRNL);
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+        
+        REPLStreambuf stdoutRedirect(std::cout, this, false);
+        REPLStreambuf stderrRedirect(std::cerr, this, true);
+        
+        redrawInputLine();
+        
+        char c;
+        while (!m_runFinished->load() && g_running.load()) {
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 100000; // 100ms
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(STDIN_FILENO, &fds);
+            
+            int ret = select(STDIN_FILENO + 1, &fds, nullptr, nullptr, &tv);
+            if (ret < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (ret == 0) continue;
+            
+            if (read(STDIN_FILENO, &c, 1) <= 0) break;
+            
+            if (c == 3) { // Ctrl+C
+                m_originalStdoutBuf->sputn("\n[VisionPipe] Stopping pipeline...\n", 35);
+                m_runtime->stop();
+                break;
+            } else if (c == 4) { // Ctrl+D
+                break;
+            } else if (c == 9) { // Tab
+                handleTabCompletion();
+            } else if (c == 127 || c == 8) { // Backspace
+                if (m_cursorPos > 0) {
+                    m_input.erase(m_cursorPos - 1, 1);
+                    m_cursorPos--;
+                    redrawInputLine();
+                }
+            } else if (c == '\x1b') {
+                char c2 = 0;
+                if (read(STDIN_FILENO, &c2, 1) > 0 && c2 == '[') {
+                    char c3 = 0;
+                    if (read(STDIN_FILENO, &c3, 1) > 0) {
+                        if (c3 == 'A') { // Up
+                            handleHistoryUp();
+                        } else if (c3 == 'B') { // Down
+                            handleHistoryDown();
+                        } else if (c3 == 'C') { // Right
+                            if (m_cursorPos < m_input.length()) {
+                                m_cursorPos++;
+                                redrawInputLine();
+                            }
+                        } else if (c3 == 'D') { // Left
+                            if (m_cursorPos > 0) {
+                                m_cursorPos--;
+                                redrawInputLine();
+                            }
+                        } else if (c3 == '3') { // Delete
+                            char c4 = 0;
+                            if (read(STDIN_FILENO, &c4, 1) > 0 && c4 == '~') {
+                                if (m_cursorPos < m_input.length()) {
+                                    m_input.erase(m_cursorPos, 1);
+                                    redrawInputLine();
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (c == 10 || c == 13) { // Enter
+                std::string cmd = m_input;
+                saveHistory(cmd);
+                
+                m_originalStdoutBuf->sputn("\n", 1);
+                
+                if (!cmd.empty()) {
+                    m_isExecutingCommand = true;
+                    m_commandExecutor(cmd);
+                    m_isExecutingCommand = false;
+                }
+                
+                m_input.clear();
+                m_cursorPos = 0;
+                redrawInputLine();
+            } else if (c >= 32 && c <= 126) {
+                m_input.insert(m_cursorPos, 1, c);
+                m_cursorPos++;
+                redrawInputLine();
+            }
+        }
+        
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+        m_originalStdoutBuf->sputn("\n", 1);
+    }
+
+private:
+    void redrawInputLine() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::string out = "\r\x1b[2K" + m_prompt + m_input;
+        int col = m_prompt.length() + m_cursorPos + 1;
+        out += "\r\x1b[" + std::to_string(col) + "G";
+        m_originalStdoutBuf->sputn(out.c_str(), out.length());
+    }
+
+    std::string getHistoryFilePath() {
+        const char* home = getenv("HOME");
+        if (home) {
+            return std::string(home) + "/.visionpipe_history";
+        }
+        return ".visionpipe_history";
+    }
+
+    void loadHistory() {
+        std::ifstream fs(getHistoryFilePath());
+        if (!fs.is_open()) return;
+        std::string line;
+        while (std::getline(fs, line)) {
+            if (!line.empty()) {
+                m_history.push_back(line);
+            }
+        }
+        m_historyIndex = m_history.size();
+    }
+
+    void saveHistory(const std::string& cmd) {
+        if (cmd.empty()) return;
+        if (!m_history.empty() && m_history.back() == cmd) {
+            m_historyIndex = m_history.size();
+            return;
+        }
+        m_history.push_back(cmd);
+        m_historyIndex = m_history.size();
+        
+        std::ofstream fs(getHistoryFilePath(), std::ios::app);
+        if (fs.is_open()) {
+            fs << cmd << "\n";
+        }
+    }
+
+    void handleHistoryUp() {
+        if (m_history.empty()) return;
+        if (m_historyIndex == m_history.size()) {
+            m_tempInput = m_input;
+        }
+        if (m_historyIndex > 0) {
+            m_historyIndex--;
+            m_input = m_history[m_historyIndex];
+            m_cursorPos = m_input.length();
+            redrawInputLine();
+        }
+    }
+
+    void handleHistoryDown() {
+        if (m_historyIndex < m_history.size()) {
+            m_historyIndex++;
+            if (m_historyIndex == m_history.size()) {
+                m_input = m_tempInput;
+            } else {
+                m_input = m_history[m_historyIndex];
+            }
+            m_cursorPos = m_input.length();
+            redrawInputLine();
+        }
+    }
+
+    void handleTabCompletion();
+
+    Runtime* m_runtime;
+    std::atomic<bool>* m_runFinished;
+    std::function<void(const std::string&)> m_commandExecutor;
+    
+    std::string m_prompt;
+    std::string m_input;
+    std::string m_tempInput;
+    size_t m_cursorPos;
+    
+    std::vector<std::string> m_history;
+    size_t m_historyIndex;
+    
+    std::streambuf* m_originalStdoutBuf;
+    std::streambuf* m_originalStderrBuf;
+    
+    std::mutex m_mutex;
+    bool m_isExecutingCommand;
+};
+
+int REPLStreambuf::overflow(int c) {
+    if (c == EOF) return c;
+    m_buffer += static_cast<char>(c);
+    if (c == '\n') {
+        m_console->handleLogOutput(m_buffer, m_oldBuf);
+        m_buffer.clear();
+    }
+    return c;
+}
+
+std::streamsize REPLStreambuf::xsputn(const char* s, std::streamsize n) {
+    for (std::streamsize i = 0; i < n; ++i) {
+        overflow(s[i]);
+    }
+    return n;
+}
+
+int REPLStreambuf::sync() {
+    if (!m_buffer.empty()) {
+        m_console->handleLogOutput(m_buffer, m_oldBuf);
+        m_buffer.clear();
+    }
+    return 0;
+}
+
+void REPLConsole::handleTabCompletion() {
+    std::string context = m_input.substr(0, m_cursorPos);
+    size_t lastSpace = context.find_last_of(" =");
+    std::string prefix;
+    std::string contextBefore;
+    if (lastSpace != std::string::npos) {
+        prefix = context.substr(lastSpace + 1);
+        contextBefore = context.substr(0, lastSpace + 1);
+    } else {
+        prefix = context;
+    }
+    
+    std::vector<std::string> candidates;
+    
+    if (context.rfind("params get ", 0) == 0) {
+        std::string pPrefix = context.substr(11);
+        if (auto store = m_runtime->interpreter().paramStore()) {
+            for (const auto& [name, _] : store->list()) {
+                if (name.rfind(pPrefix, 0) == 0) {
+                    candidates.push_back(name);
+                }
+            }
+        }
+        contextBefore = "params get ";
+        prefix = pPrefix;
+    } else if (context.rfind("params set ", 0) == 0) {
+        std::string pPrefix = context.substr(11);
+        size_t eqPos = pPrefix.find('=');
+        if (eqPos == std::string::npos) {
+            if (auto store = m_runtime->interpreter().paramStore()) {
+                for (const auto& [name, _] : store->list()) {
+                    if (name.rfind(pPrefix, 0) == 0) {
+                        candidates.push_back(name + "=");
+                    }
+                }
+            }
+            contextBefore = "params set ";
+            prefix = pPrefix;
+        }
+    } else if (context.rfind("params ", 0) == 0) {
+        std::string sub = context.substr(7);
+        std::vector<std::string> subs = {"list", "get", "set"};
+        for (const auto& s : subs) {
+            if (s.rfind(sub, 0) == 0) {
+                candidates.push_back(s);
+            }
+        }
+        contextBefore = "params ";
+        prefix = sub;
+    } else if (context.rfind("inspect ", 0) == 0) {
+        std::string varPrefix = context.substr(8);
+        for (const auto& name : m_runtime->interpreter().getVariableNames()) {
+            if (name.rfind(varPrefix, 0) == 0) {
+                candidates.push_back(name);
+            }
+        }
+        contextBefore = "inspect ";
+        prefix = varPrefix;
+    } else if (context.find(' ') == std::string::npos) {
+        std::vector<std::string> cmds = {
+            "help", "params", "inspect", "throughput", "quit", "exit"
+        };
+        for (const auto& hName : m_runtime->interpreter().getCliHookNames()) {
+            cmds.push_back(hName);
+        }
+        for (const auto& c : cmds) {
+            if (c.rfind(prefix, 0) == 0) {
+                candidates.push_back(c);
+            }
+        }
+    }
+    
+    if (candidates.empty()) return;
+    
+    if (candidates.size() == 1) {
+        std::string completion = candidates[0];
+        m_input = contextBefore + completion + m_input.substr(m_cursorPos);
+        m_cursorPos = contextBefore.length() + completion.length();
+        redrawInputLine();
+    } else {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_originalStdoutBuf->sputn("\n", 1);
+        std::string listStr = "Suggestions: ";
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (i > 0) listStr += "  ";
+            listStr += candidates[i];
+        }
+        listStr += "\n";
+        m_originalStdoutBuf->sputn(listStr.c_str(), listStr.length());
+        
+        std::string out = m_prompt + m_input;
+        int col = m_prompt.length() + m_cursorPos + 1;
+        out += "\r\x1b[" + std::to_string(col) + "G";
+        m_originalStdoutBuf->sputn(out.c_str(), out.length());
+    }
+}
+
+#endif
+
+// Signal handler implementation
 
 void signalHandler(int signum) {
     (void)signum;
@@ -599,16 +1003,7 @@ int cmdRun(const CLIOptions& opts) {
             // Wait a little bit for pipeline to initialize
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             
-            std::cout << "[VisionPipe] CLI Mode active. Type 'help' for commands." << std::endl;
-            std::string line;
-            while (!runFinished.load() && g_running.load()) {
-                std::cout << "visionpipe> " << std::flush;
-                if (!std::getline(std::cin, line)) {
-                    // EOF
-                    break;
-                }
-                if (line.empty()) continue;
-                
+            auto commandExecutor = [&](const std::string& line) {
                 std::istringstream iss(line);
                 std::string cmd;
                 iss >> cmd;
@@ -647,7 +1042,6 @@ int cmdRun(const CLIOptions& opts) {
                 } else if (cmd == "quit" || cmd == "exit" || cmd == "q") {
                     std::cout << "[VisionPipe] Stopping pipeline..." << std::endl;
                     runtime.stop();
-                    break;
                 } else if (cmd == "throughput") {
                     runtime.printThroughput();
                 } else if (cmd == "params") {
@@ -807,7 +1201,24 @@ int cmdRun(const CLIOptions& opts) {
                         std::cout << "Unknown command: " << cmd << ". Type 'help' for available commands." << std::endl;
                     }
                 }
+            };
+
+#if REPL_CON_SUPPORTED
+            std::cout << "[VisionPipe] CLI Mode active. Type 'help' for commands." << std::endl;
+            REPLConsole repl(runtime, runFinished, commandExecutor);
+            repl.run();
+#else
+            std::cout << "[VisionPipe] CLI Mode active (Standard getline fallback). Type 'help' for commands." << std::endl;
+            std::string line;
+            while (!runFinished.load() && g_running.load()) {
+                std::cout << "visionpipe> " << std::flush;
+                if (!std::getline(std::cin, line)) {
+                    break;
+                }
+                if (line.empty()) continue;
+                commandExecutor(line);
             }
+#endif
             
             runtime.stop();
             if (runThread.joinable()) {

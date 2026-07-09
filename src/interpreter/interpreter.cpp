@@ -373,6 +373,19 @@ bool Interpreter::hasVariable(const std::string& name) const {
     return false;
 }
 
+std::vector<std::string> Interpreter::getVariableNames() const {
+    std::unordered_set<std::string> names;
+    for (const auto& scope : _scopes) {
+        for (const auto& [name, _] : scope.variables) {
+            names.insert(name);
+        }
+    }
+    for (const auto& name : _globalVarNames) {
+        names.insert(name);
+    }
+    return std::vector<std::string>(names.begin(), names.end());
+}
+
 // ============================================================================
 // State management
 // ============================================================================
