@@ -157,6 +157,13 @@ static std::string escapeWireString(const std::string& input) {
     return out;
 }
 
+static std::string trim(const std::string& str) {
+    size_t first = str.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    size_t last = str.find_last_not_of(" \t\r\n");
+    return str.substr(first, (last - first + 1));
+}
+
 #if REPL_CON_SUPPORTED
 
 class REPLConsole;
@@ -1076,7 +1083,6 @@ int cmdRun(const CLIOptions& opts) {
                     } else if (action == "set") {
                         std::string rest;
                         std::getline(iss, rest);
-                        if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
                         
                         size_t eq = rest.find('=');
                         std::string name, valStr;
@@ -1087,11 +1093,10 @@ int cmdRun(const CLIOptions& opts) {
                             std::istringstream valIss(rest);
                             valIss >> name;
                             std::getline(valIss, valStr);
-                            if (!valStr.empty() && valStr.front() == ' ') valStr.erase(0, 1);
                         }
                         
-                        while (!name.empty() && name.back() == ' ') name.pop_back();
-                        while (!name.empty() && name.front() == ' ') name.erase(0, 1);
+                        name = trim(name);
+                        valStr = trim(valStr);
                         
                         if (name.empty() || valStr.empty()) {
                             std::cout << "Usage: params set <name>=<value>  or  params set <name> <value>" << std::endl;
