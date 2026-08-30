@@ -309,6 +309,12 @@ std::string GlobalStmt::toString(int ind) const {
     return oss.str();
 }
 
+std::string PromoteStmt::toString(int ind) const {
+    std::ostringstream oss;
+    oss << indent(ind) << "promote " << (isCache ? "\"" + name + "\"" : name);
+    return oss.str();
+}
+
 std::string ParamRefExpr::toString(int ind) const {
     return indent(ind) + "@" + paramName;
 }

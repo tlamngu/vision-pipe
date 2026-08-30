@@ -4,6 +4,64 @@
 
 namespace visionpipe {
 
+static cv::Mat serializeKeyPoints(const std::vector<cv::KeyPoint>& kpts) {
+    cv::Mat mat(static_cast<int>(kpts.size()), 7, CV_32F);
+    for (size_t i = 0; i < kpts.size(); ++i) {
+        mat.at<float>(i, 0) = kpts[i].pt.x;
+        mat.at<float>(i, 1) = kpts[i].pt.y;
+        mat.at<float>(i, 2) = kpts[i].size;
+        mat.at<float>(i, 3) = kpts[i].angle;
+        mat.at<float>(i, 4) = kpts[i].response;
+        mat.at<float>(i, 5) = static_cast<float>(kpts[i].octave);
+        mat.at<float>(i, 6) = static_cast<float>(kpts[i].class_id);
+    }
+    return mat;
+}
+
+static std::vector<cv::KeyPoint> deserializeKeyPoints(const cv::Mat& mat) {
+    std::vector<cv::KeyPoint> kpts;
+    if (mat.empty() || mat.cols < 7) return kpts;
+    kpts.reserve(mat.rows);
+    for (int i = 0; i < mat.rows; ++i) {
+        cv::KeyPoint kp;
+        kp.pt.x = mat.at<float>(i, 0);
+        kp.pt.y = mat.at<float>(i, 1);
+        kp.size = mat.at<float>(i, 2);
+        kp.angle = mat.at<float>(i, 3);
+        kp.response = mat.at<float>(i, 4);
+        kp.octave = static_cast<int>(mat.at<float>(i, 5));
+        kp.class_id = static_cast<int>(mat.at<float>(i, 6));
+        kpts.push_back(kp);
+    }
+    return kpts;
+}
+
+static cv::Mat serializeMatches(const std::vector<cv::DMatch>& matches) {
+    cv::Mat mat(static_cast<int>(matches.size()), 4, CV_32F);
+    for (size_t i = 0; i < matches.size(); ++i) {
+        mat.at<float>(i, 0) = static_cast<float>(matches[i].queryIdx);
+        mat.at<float>(i, 1) = static_cast<float>(matches[i].trainIdx);
+        mat.at<float>(i, 2) = static_cast<float>(matches[i].imgIdx);
+        mat.at<float>(i, 3) = matches[i].distance;
+    }
+    return mat;
+}
+
+static std::vector<cv::DMatch> deserializeMatches(const cv::Mat& mat) {
+    std::vector<cv::DMatch> matches;
+    if (mat.empty() || mat.cols < 4) return matches;
+    matches.reserve(mat.rows);
+    for (int i = 0; i < mat.rows; ++i) {
+        cv::DMatch m;
+        m.queryIdx = static_cast<int>(mat.at<float>(i, 0));
+        m.trainIdx = static_cast<int>(mat.at<float>(i, 1));
+        m.imgIdx = static_cast<int>(mat.at<float>(i, 2));
+        m.distance = mat.at<float>(i, 3);
+        matches.push_back(m);
+    }
+    return matches;
+}
+
 void registerFeatureItems(ItemRegistry& registry) {
     registry.add<GoodFeaturesToTrackItem>();
     registry.add<CornerHarrisItem>();
@@ -194,7 +252,31 @@ CornerSubPixItem::CornerSubPixItem() {
 }
 
 ExecutionResult CornerSubPixItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Sub-pixel refinement works on previously detected corners
+    int winSize = args.size() > 0 ? static_cast<int>(args[0].asNumber()) : 5;
+    int zeroZone = args.size() > 1 ? static_cast<int>(args[1].asNumber()) : -1;
+    int maxCount = args.size() > 2 ? static_cast<int>(args[2].asNumber()) : 30;
+    double epsilon = args.size() > 3 ? args[3].asNumber() : 0.001;
+
+    cv::Mat cornersMat = ctx.cacheManager->get("corners");
+    if (cornersMat.empty()) {
+        return ExecutionResult::fail("No corners found in cache (under key 'corners')");
+    }
+
+    std::vector<cv::Point2f> corners;
+    cornersMat.copyTo(corners);
+
+    cv::Mat gray = ctx.currentMat;
+    if (gray.channels() > 1) {
+        cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
+    }
+
+    cv::cornerSubPix(gray, corners, cv::Size(winSize, winSize), cv::Size(zeroZone, zeroZone),
+                     cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::COUNT, maxCount, epsilon));
+
+    cv::Mat refinedCornersMat;
+    cv::Mat(corners).copyTo(refinedCornersMat);
+    ctx.cacheManager->set("corners", refinedCornersMat);
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -246,6 +328,8 @@ ExecutionResult SimpleBlobDetectorItem::execute(const std::vector<RuntimeValue>&
     std::vector<cv::KeyPoint> keypoints;
     detector->detect(ctx.currentMat, keypoints);
     
+    ctx.cacheManager->set("blob_keypoints", serializeKeyPoints(keypoints));
+    
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 0, 255), cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
     
@@ -286,6 +370,7 @@ ExecutionResult ORBItem::execute(const std::vector<RuntimeValue>& args, Executio
     orb->detectAndCompute(ctx.currentMat, cv::noArray(), keypoints, descriptors);
     
     ctx.cacheManager->set(cacheId + "_descriptors", descriptors);
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -329,6 +414,7 @@ ExecutionResult SIFTItem::execute(const std::vector<RuntimeValue>& args, Executi
     sift->detectAndCompute(ctx.currentMat, cv::noArray(), keypoints, descriptors);
     
     ctx.cacheManager->set(cacheId + "_descriptors", descriptors);
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -368,6 +454,7 @@ ExecutionResult AKAZEItem::execute(const std::vector<RuntimeValue>& args, Execut
     akaze->detectAndCompute(ctx.currentMat, cv::noArray(), keypoints, descriptors);
     
     ctx.cacheManager->set(cacheId + "_descriptors", descriptors);
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -407,6 +494,7 @@ ExecutionResult BRISKItem::execute(const std::vector<RuntimeValue>& args, Execut
     brisk->detectAndCompute(ctx.currentMat, cv::noArray(), keypoints, descriptors);
     
     ctx.cacheManager->set(cacheId + "_descriptors", descriptors);
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -425,9 +513,10 @@ FASTItem::FASTItem() {
     _params = {
         ParamDef::optional("threshold", BaseType::INT, "Detection threshold", 10),
         ParamDef::optional("nonmax_suppression", BaseType::BOOL, "Non-maximum suppression", true),
-        ParamDef::optional("type", BaseType::STRING, "Type: 9_16, 7_12, 5_8", "9_16")
+        ParamDef::optional("type", BaseType::STRING, "Type: 9_16, 7_12, 5_8", "9_16"),
+        ParamDef::optional("cache_id", BaseType::STRING, "Cache ID", "fast")
     };
-    _example = "fast(10, true, \"9_16\")";
+    _example = "fast(10, true, \"9_16\", \"fast\")";
     _returnType = "mat";
     _tags = {"fast", "corners", "features"};
 }
@@ -436,6 +525,7 @@ ExecutionResult FASTItem::execute(const std::vector<RuntimeValue>& args, Executi
     int threshold = args.size() > 0 ? static_cast<int>(args[0].asNumber()) : 10;
     bool nonmaxSuppression = args.size() > 1 ? args[1].asBool() : true;
     std::string typeStr = args.size() > 2 ? args[2].asString() : "9_16";
+    std::string cacheId = args.size() > 3 ? args[3].asString() : "fast";
     
     cv::FastFeatureDetector::DetectorType type = cv::FastFeatureDetector::TYPE_9_16;
     if (typeStr == "7_12") type = cv::FastFeatureDetector::TYPE_7_12;
@@ -445,6 +535,8 @@ ExecutionResult FASTItem::execute(const std::vector<RuntimeValue>& args, Executi
     
     std::vector<cv::KeyPoint> keypoints;
     detector->detect(ctx.currentMat, keypoints);
+    
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -463,9 +555,10 @@ AGASTItem::AGASTItem() {
     _params = {
         ParamDef::optional("threshold", BaseType::INT, "Detection threshold", 10),
         ParamDef::optional("nonmax_suppression", BaseType::BOOL, "Non-maximum suppression", true),
-        ParamDef::optional("type", BaseType::STRING, "Type: 5_8, 7_12d, 7_12s, oast_9_16", "oast_9_16")
+        ParamDef::optional("type", BaseType::STRING, "Type: 5_8, 7_12d, 7_12s, oast_9_16", "oast_9_16"),
+        ParamDef::optional("cache_id", BaseType::STRING, "Cache ID", "agast")
     };
-    _example = "agast(10, true, \"oast_9_16\")";
+    _example = "agast(10, true, \"oast_9_16\", \"agast\")";
     _returnType = "mat";
     _tags = {"agast", "corners", "features"};
 }
@@ -474,6 +567,7 @@ ExecutionResult AGASTItem::execute(const std::vector<RuntimeValue>& args, Execut
     int threshold = args.size() > 0 ? static_cast<int>(args[0].asNumber()) : 10;
     bool nonmaxSuppression = args.size() > 1 ? args[1].asBool() : true;
     std::string typeStr = args.size() > 2 ? args[2].asString() : "oast_9_16";
+    std::string cacheId = args.size() > 3 ? args[3].asString() : "agast";
     
     cv::AgastFeatureDetector::DetectorType type = cv::AgastFeatureDetector::OAST_9_16;
     if (typeStr == "5_8") type = cv::AgastFeatureDetector::AGAST_5_8;
@@ -484,6 +578,8 @@ ExecutionResult AGASTItem::execute(const std::vector<RuntimeValue>& args, Execut
     
     std::vector<cv::KeyPoint> keypoints;
     detector->detect(ctx.currentMat, keypoints);
+    
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -527,6 +623,7 @@ ExecutionResult KAZEItem::execute(const std::vector<RuntimeValue>& args, Executi
     kaze->detectAndCompute(ctx.currentMat, cv::noArray(), keypoints, descriptors);
     
     ctx.cacheManager->set(cacheId + "_descriptors", descriptors);
+    ctx.cacheManager->set(cacheId + "_keypoints", serializeKeyPoints(keypoints));
     
     cv::Mat result;
     cv::drawKeypoints(ctx.currentMat, keypoints, result, cv::Scalar(0, 255, 0));
@@ -590,6 +687,8 @@ ExecutionResult BFMatcherItem::execute(const std::vector<RuntimeValue>& args, Ex
     
     // Store match count
     ctx.cacheManager->set("match_count", cv::Mat(1, 1, CV_32S, cv::Scalar(static_cast<int>(goodMatches.size()))));
+    ctx.cacheManager->set(queryCache + "_" + trainCache + "_matches", serializeMatches(goodMatches));
+    ctx.cacheManager->set("matches", serializeMatches(goodMatches));
     
     return ExecutionResult::ok(ctx.currentMat);
 }
@@ -648,6 +747,8 @@ ExecutionResult FlannMatcherItem::execute(const std::vector<RuntimeValue>& args,
     }
     
     ctx.cacheManager->set("match_count", cv::Mat(1, 1, CV_32S, cv::Scalar(static_cast<int>(goodMatches.size()))));
+    ctx.cacheManager->set(queryCache + "_" + trainCache + "_matches", serializeMatches(goodMatches));
+    ctx.cacheManager->set("matches", serializeMatches(goodMatches));
     
     return ExecutionResult::ok(ctx.currentMat);
 }
@@ -670,7 +771,40 @@ DrawMatchesItem::DrawMatchesItem() {
 }
 
 ExecutionResult DrawMatchesItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string img1Cache = args[0].asString();
+    std::string img2Cache = args[1].asString();
+
+    cv::Mat img1 = ctx.cacheManager->get(img1Cache);
+    cv::Mat img2 = ctx.cacheManager->get(img2Cache);
+    if (img1.empty() || img2.empty()) {
+        return ExecutionResult::fail("Images not found in cache for matching");
+    }
+
+    cv::Mat kpts1Mat = ctx.cacheManager->get(img1Cache + "_keypoints");
+    cv::Mat kpts2Mat = ctx.cacheManager->get(img2Cache + "_keypoints");
+    if (kpts1Mat.empty() || kpts2Mat.empty()) {
+        return ExecutionResult::fail("Keypoints not found in cache for matching");
+    }
+
+    cv::Mat matchesMat = ctx.cacheManager->get(img1Cache + "_" + img2Cache + "_matches");
+    if (matchesMat.empty()) {
+        matchesMat = ctx.cacheManager->get(img2Cache + "_" + img1Cache + "_matches");
+    }
+    if (matchesMat.empty()) {
+        matchesMat = ctx.cacheManager->get("matches");
+    }
+    if (matchesMat.empty()) {
+        return ExecutionResult::fail("Matches not found in cache");
+    }
+
+    std::vector<cv::KeyPoint> kpts1 = deserializeKeyPoints(kpts1Mat);
+    std::vector<cv::KeyPoint> kpts2 = deserializeKeyPoints(kpts2Mat);
+    std::vector<cv::DMatch> matches = deserializeMatches(matchesMat);
+
+    cv::Mat result;
+    cv::drawMatches(img1, kpts1, img2, kpts2, matches, result);
+
+    return ExecutionResult::ok(result);
 }
 
 // ============================================================================
@@ -683,15 +817,34 @@ DrawKeypointsItem::DrawKeypointsItem() {
     _category = "feature";
     _params = {
         ParamDef::optional("color", BaseType::STRING, "Keypoint color", "green"),
-        ParamDef::optional("rich", BaseType::BOOL, "Draw rich keypoints with size and orientation", true)
+        ParamDef::optional("rich", BaseType::BOOL, "Draw rich keypoints with size and orientation", true),
+        ParamDef::optional("cache_id", BaseType::STRING, "Cache ID for keypoints", "orb")
     };
-    _example = "draw_keypoints(\"green\", true)";
+    _example = "draw_keypoints(\"green\", true, \"orb\")";
     _returnType = "mat";
     _tags = {"draw", "keypoints", "features"};
 }
 
 ExecutionResult DrawKeypointsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string colorStr = args.size() > 0 ? args[0].asString() : "green";
+    bool rich = args.size() > 1 ? args[1].asBool() : true;
+    std::string cacheId = args.size() > 2 ? args[2].asString() : "orb";
+
+    cv::Mat keypointsMat = ctx.cacheManager->get(cacheId + "_keypoints");
+    if (keypointsMat.empty()) {
+        return ExecutionResult::fail("No keypoints found in cache for ID: " + cacheId);
+    }
+
+    std::vector<cv::KeyPoint> keypoints = deserializeKeyPoints(keypointsMat);
+    cv::Scalar color(0, 255, 0);
+    if (colorStr == "red") color = cv::Scalar(0, 0, 255);
+    else if (colorStr == "blue") color = cv::Scalar(255, 0, 0);
+
+    cv::Mat result;
+    cv::drawKeypoints(ctx.currentMat, keypoints, result, color,
+                      rich ? cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS : cv::DrawMatchesFlags::DEFAULT);
+
+    return ExecutionResult::ok(result);
 }
 
 // ============================================================================

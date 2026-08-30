@@ -24,6 +24,9 @@
 #include "iox2/service_name.hpp"
 #include "iox2/publisher.hpp"    // pulls in sample_mut.hpp + sample_mut_uninit.hpp
 #include "iox2/subscriber.hpp"   // pulls in sample.hpp
+#include "iox2/notifier.hpp"
+#include "iox2/listener.hpp"
+#include <thread>
 
 #include <opencv2/core/mat.hpp>
 #include <cstring>
@@ -45,6 +48,8 @@ using IpcPublisher  = iox2::Publisher<iox2::ServiceType::Ipc,
                                       iox2::bb::Slice<uint8_t>, void>;
 using IpcSubscriber = iox2::Subscriber<iox2::ServiceType::Ipc,
                                        iox2::bb::Slice<uint8_t>, void>;
+using IpcNotifier   = iox2::Notifier<iox2::ServiceType::Ipc>;
+using IpcListener   = iox2::Listener<iox2::ServiceType::Ipc>;
 
 // ============================================================================
 // Process-wide Iceoryx2 node (singleton, lazily created)
@@ -80,6 +85,8 @@ static IpcNode& getNode() {
 struct Iox2ChannelSessionImpl final : public Iox2ChannelSession {
     std::optional<IpcPublisher>  pub;
     std::optional<IpcSubscriber> sub;
+    std::optional<IpcNotifier>   notifier;
+    std::optional<IpcListener>   listener;
 
     // ── publish ───────────────────────────────────────────────────────────
     bool publish(const void* data, size_t dataBytes,
@@ -113,7 +120,48 @@ struct Iox2ChannelSessionImpl final : public Iox2ChannelSession {
             std::cerr << "[iox2] send() failed for '" << name << "'\n";
             return false;
         }
+
+        // Use plain notify() as a doorbell — do NOT encode seqNum as EventId.
+        // iceoryx2 EventId is bounded by the service's event_id_max_value which
+        // defaults to 255 (u8::MAX). Passing a seqNum > 255 causes
+        // notify_with_custom_event_id() to silently fail and no event is fired.
+        // The real sequence number is already embedded inside the frame payload
+        // and is read by the consumer via iox2FrameRead(), so using a fixed
+        // doorbell id of 1 is sufficient and correct.
+        if (notifier.has_value()) {
+            (void)notifier->notify();
+        }else {
+            std::cerr << "[iox2] publish: no notifier for channel '" << name << "'\n";
+        }
+
         return true;
+    }
+
+    bool waitForEvent(uint64_t& seq) override {
+        if (!listener.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return false;
+        }
+
+        // Drain ALL pending activations in one timed_wait call.
+        // Since we switched to notify() (doorbell), iceoryx2 may coalesce
+        // multiple notifications into fewer activations. Draining all of them
+        // ensures we don't throttle callback throughput under fast publishers.
+        bool eventReceived = false;
+        (void)listener->timed_wait([&](iox2::EventActivation /*act*/) {
+            // Event ID is always the default (1) — the real seqNum is read
+            // from the frame payload by iox2FrameRead() after this wakeup.
+            eventReceived = true;
+        }, iox2::bb::Duration::from_millis(100));
+
+        // seq is intentionally set to 0: the caller (iox2FrameWaitForEvent)
+        // ignores it; the true sequence number is embedded in the received
+        // frame's IceoryxFrameMeta and is stored in lastReadSeq after receive().
+        if (eventReceived) {
+            seq = 0;
+            return true;
+        }
+        return false;
     }
 
     // ── receive ───────────────────────────────────────────────────────────
@@ -280,6 +328,47 @@ Iox2ChannelSession* iox2ChannelCreate(const std::string& name,
     } else {
         std::cerr << "[iox2] Warning: failed to create subscriber for '"
                   << name << "'\n";
+    }
+
+    // Event Service for signaling (doorbell only — EventId(1) is the sole value used).
+    // Do NOT override event_id_max_value: passing UINT64_MAX causes
+    // open_or_create() to fail on iceoryx2 v0.8.x, leaving notifier/listener
+    // empty and generating "no notifier" warnings on every publish.
+    // The default cap (255) is far more than enough for a fixed doorbell id of 1.
+    auto evSnameResult = iox2::ServiceName::create((svcName(name) + "_ev").c_str());
+    if (!evSnameResult.has_value()) {
+        std::cerr << "[iox2] ServiceName::create failed for event service of channel '"
+                  << name << "'\n";
+    } else {
+        auto evSname = std::move(evSnameResult).value();
+        auto evServiceResult = getNode()
+            .service_builder(evSname)
+            .event()
+            .open_or_create();
+        if (!evServiceResult.has_value()) {
+            std::cerr << "[iox2] event service open_or_create() failed for channel '"
+                      << name << "' — notifier/listener will be unavailable\n";
+        } else {
+            auto evService = std::move(evServiceResult).value();
+
+            auto notifierResult = evService.notifier_builder()
+                                           .default_event_id(iox2::EventId(1))
+                                           .create();
+            if (notifierResult.has_value()) {
+                impl->notifier = std::move(notifierResult).value();
+            } else {
+                std::cerr << "[iox2] notifier_builder::create() failed for channel '"
+                          << name << "'\n";
+            }
+
+            auto listenerResult = evService.listener_builder().create();
+            if (listenerResult.has_value()) {
+                impl->listener = std::move(listenerResult).value();
+            } else {
+                std::cerr << "[iox2] listener_builder::create() failed for channel '"
+                          << name << "'\n";
+            }
+        }
     }
 
     auto* ptr = impl.get();

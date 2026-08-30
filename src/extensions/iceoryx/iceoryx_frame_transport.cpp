@@ -52,6 +52,10 @@ bool iox2FrameWrite(const std::string& name, const cv::Mat& frame, uint64_t time
     if (!session) {
         // Auto-create using the frame's actual geometry
         session = iox2ChannelCreate(name, frame.cols, frame.rows, frame.type());
+        std::cout << "[iox2_transport] iox2FrameWrite: auto-created channel '"
+                  << name << "' with geometry "
+                  << frame.cols << "x" << frame.rows
+                  << " type=" << frame.type() << "\n";
         if (!session) return false;
     }
 
@@ -90,6 +94,12 @@ bool iox2FrameRead(const std::string& name, cv::Mat& out) {
         if (!session) return false;
     }
     return session->receive(out);
+}
+
+bool iox2FrameWaitForEvent(const std::string& name, uint64_t& seq) {
+    auto* session = iox2ChannelGet(name);
+    if (!session) return false;
+    return session->waitForEvent(seq);
 }
 
 // ============================================================================

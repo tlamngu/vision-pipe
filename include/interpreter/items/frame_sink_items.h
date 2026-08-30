@@ -45,6 +45,11 @@ public:
      */
     void closeAll();
 
+    /**
+     * @brief Close a specific producer by name
+     */
+    void closeProducer(const std::string& sinkName);
+
 private:
     FrameSinkRegistry() = default;
     std::string _sessionId;
@@ -91,6 +96,15 @@ public:
 class FrameSinkCloseItem : public InterpreterItem {
 public:
     FrameSinkCloseItem();
+    ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
+};
+
+/**
+ * @brief Publishes multiple frames packed together
+ */
+class BulkFrameSinkRtItem : public InterpreterItem {
+public:
+    BulkFrameSinkRtItem();
     ExecutionResult execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) override;
 };
 

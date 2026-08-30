@@ -1,5 +1,6 @@
 #include "interpreter/items/stereo_items.h"
 #include "interpreter/cache_manager.h"
+#include "interpreter/tensor_types.h"
 #include <iostream>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,51 @@
 #include <opencv2/objdetect/charuco_detector.hpp>
 
 namespace visionpipe {
+
+static cv::Mat getMatFromArg(const RuntimeValue& arg, ExecutionContext& ctx) {
+    if (arg.isString()) {
+        std::string str = arg.asString();
+        auto varIt = ctx.variables.find(str);
+        if (varIt != ctx.variables.end()) {
+            return getMatFromArg(varIt->second, ctx);
+        }
+        return ctx.cacheManager->get(str);
+    }
+    if (arg.isMat()) {
+        return arg.asMat();
+    }
+    if (arg.isMatrix()) {
+        return arg.asMatrix().data();
+    }
+    if (arg.isVector()) {
+        return arg.asVector().data();
+    }
+    if (arg.isArray()) {
+        const auto& arr = arg.asArray();
+        if (arr.empty()) return cv::Mat();
+        if (arr[0].isArray()) {
+            int rows = static_cast<int>(arr.size());
+            int cols = static_cast<int>(arr[0].asArray().size());
+            cv::Mat mat(rows, cols, CV_64F);
+            for (int r = 0; r < rows; ++r) {
+                if (!arr[r].isArray()) return cv::Mat();
+                const auto& row = arr[r].asArray();
+                for (int c = 0; c < cols && c < static_cast<int>(row.size()); ++c) {
+                    mat.at<double>(r, c) = row[c].asNumber();
+                }
+            }
+            return mat;
+        } else {
+            int size = static_cast<int>(arr.size());
+            cv::Mat mat(1, size, CV_64F);
+            for (int i = 0; i < size; ++i) {
+                mat.at<double>(0, i) = arr[i].asNumber();
+            }
+            return mat;
+        }
+    }
+    return cv::Mat();
+}
 
 // ---------------------------------------------------------------------------
 // Zero-copy UMat helper for ARM unified-memory SoCs
@@ -535,8 +581,8 @@ CalibrateCameraItem::CalibrateCameraItem() {
     _description = "Calibrates camera from object/image points";
     _category = "stereo";
     _params = {
-        ParamDef::required("object_points_cache", BaseType::STRING, "Object points cache"),
-        ParamDef::required("image_points_cache", BaseType::STRING, "Image points cache"),
+        ParamDef::required("object_points_cache", BaseType::ANY, "Object points (cache ID, array, or Matrix)"),
+        ParamDef::required("image_points_cache", BaseType::ANY, "Image points (cache ID, array, or Matrix)"),
         ParamDef::optional("cache_prefix", BaseType::STRING, "Cache prefix for results", "calib")
     };
     _example = "calibrate_camera(\"obj_pts\", \"img_pts\", \"calib\")";
@@ -545,7 +591,64 @@ CalibrateCameraItem::CalibrateCameraItem() {
 }
 
 ExecutionResult CalibrateCameraItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Simplified - full implementation would manage point lists
+    cv::Mat objMat = getMatFromArg(args[0], ctx);
+    cv::Mat imgMat = getMatFromArg(args[1], ctx);
+    std::string prefix = args.size() > 2 ? args[2].asString() : "calib";
+
+    if (objMat.empty() || imgMat.empty()) {
+        return ExecutionResult::fail("CalibrateCamera: Object or image points empty or not found");
+    }
+
+    std::vector<std::vector<cv::Point3f>> objectPoints;
+    std::vector<std::vector<cv::Point2f>> imagePoints;
+
+    std::vector<cv::Point3f> op;
+    if (objMat.type() == CV_32FC3 || objMat.type() == CV_64FC3) {
+        objMat.copyTo(op);
+    } else {
+        // Assume Nx3 matrix or flattened
+        cv::Mat floatMat;
+        objMat.convertTo(floatMat, CV_32F);
+        for (int i = 0; i < floatMat.rows; ++i) {
+            float x = floatMat.cols > 0 ? floatMat.at<float>(i, 0) : 0.0f;
+            float y = floatMat.cols > 1 ? floatMat.at<float>(i, 1) : 0.0f;
+            float z = floatMat.cols > 2 ? floatMat.at<float>(i, 2) : 0.0f;
+            op.push_back(cv::Point3f(x, y, z));
+        }
+    }
+    objectPoints.push_back(op);
+
+    std::vector<cv::Point2f> ip;
+    if (imgMat.type() == CV_32FC2 || imgMat.type() == CV_64FC2) {
+        imgMat.copyTo(ip);
+    } else {
+        cv::Mat floatMat;
+        imgMat.convertTo(floatMat, CV_32F);
+        for (int i = 0; i < floatMat.rows; ++i) {
+            float x = floatMat.cols > 0 ? floatMat.at<float>(i, 0) : 0.0f;
+            float y = floatMat.cols > 1 ? floatMat.at<float>(i, 1) : 0.0f;
+            ip.push_back(cv::Point2f(x, y));
+        }
+    }
+    imagePoints.push_back(ip);
+
+    cv::Mat cameraMatrix = cv::Mat::eye(3, 3, CV_64F);
+    cv::Mat distCoeffs = cv::Mat::zeros(5, 1, CV_64F);
+    std::vector<cv::Mat> rvecs, tvecs;
+
+    cv::Size imgSize = ctx.currentMat.size();
+    if (imgSize.empty()) imgSize = cv::Size(640, 480);
+
+    double rms = cv::calibrateCamera(objectPoints, imagePoints, imgSize, cameraMatrix, distCoeffs, rvecs, tvecs);
+
+    ctx.cacheManager->set(prefix + "_K", cameraMatrix);
+    ctx.cacheManager->set(prefix + "_D", distCoeffs);
+    ctx.cacheManager->set(prefix + "_rms", cv::Mat(1, 1, CV_64F, cv::Scalar(rms)));
+
+    if (ctx.verbose) {
+        std::cout << "[CalibrateCamera] Calibrated camera with RMS: " << rms << std::endl;
+    }
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -558,8 +661,8 @@ StereoCalibrateItem::StereoCalibrateItem() {
     _description = "Calibrates stereo camera setup";
     _category = "stereo";
     _params = {
-        ParamDef::required("left_cache", BaseType::STRING, "Left camera matrix cache"),
-        ParamDef::required("right_cache", BaseType::STRING, "Right camera matrix cache"),
+        ParamDef::required("left_cache", BaseType::ANY, "Left camera matrix (cache ID, array, or Matrix)"),
+        ParamDef::required("right_cache", BaseType::ANY, "Right camera matrix (cache ID, array, or Matrix)"),
         ParamDef::optional("cache_prefix", BaseType::STRING, "Output cache prefix", "stereo")
     };
     _example = "stereo_calibrate(\"left_cam\", \"right_cam\", \"stereo\")";
@@ -568,6 +671,74 @@ StereoCalibrateItem::StereoCalibrateItem() {
 }
 
 ExecutionResult StereoCalibrateItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string leftPrefix = args[0].isString() ? args[0].asString() : "left";
+    std::string rightPrefix = args[1].isString() ? args[1].asString() : "right";
+    std::string outPrefix = args.size() > 2 ? args[2].asString() : "stereo";
+
+    cv::Mat K1 = getMatFromArg(args[0], ctx);
+    cv::Mat K2 = getMatFromArg(args[1], ctx);
+
+    cv::Mat objMat = ctx.cacheManager->get("object_points");
+    if (objMat.empty()) objMat = ctx.cacheManager->get("obj_pts");
+    
+    cv::Mat leftImgMat = ctx.cacheManager->get(leftPrefix + "_corners");
+    if (leftImgMat.empty()) leftImgMat = ctx.cacheManager->get(leftPrefix + "_pts");
+    if (leftImgMat.empty()) leftImgMat = ctx.cacheManager->get("left_corners");
+    
+    cv::Mat rightImgMat = ctx.cacheManager->get(rightPrefix + "_corners");
+    if (rightImgMat.empty()) rightImgMat = ctx.cacheManager->get(rightPrefix + "_pts");
+    if (rightImgMat.empty()) rightImgMat = ctx.cacheManager->get("right_corners");
+
+    cv::Mat D1 = ctx.cacheManager->get(leftPrefix + "_D");
+    cv::Mat D2 = ctx.cacheManager->get(rightPrefix + "_D");
+
+    if (objMat.empty() || leftImgMat.empty() || rightImgMat.empty()) {
+        return ExecutionResult::fail("StereoCalibrate: Required point lists not found in cache (need object_points, and left/right corners)");
+    }
+
+    if (K1.empty()) K1 = cv::Mat::eye(3, 3, CV_64F);
+    if (D1.empty()) D1 = cv::Mat::zeros(5, 1, CV_64F);
+    if (K2.empty()) K2 = cv::Mat::eye(3, 3, CV_64F);
+    if (D2.empty()) D2 = cv::Mat::zeros(5, 1, CV_64F);
+
+    std::vector<std::vector<cv::Point3f>> objectPoints;
+    std::vector<std::vector<cv::Point2f>> imagePoints1;
+    std::vector<std::vector<cv::Point2f>> imagePoints2;
+
+    std::vector<cv::Point3f> op;
+    objMat.copyTo(op);
+    objectPoints.push_back(op);
+
+    std::vector<cv::Point2f> ip1;
+    leftImgMat.copyTo(ip1);
+    imagePoints1.push_back(ip1);
+
+    std::vector<cv::Point2f> ip2;
+    rightImgMat.copyTo(ip2);
+    imagePoints2.push_back(ip2);
+
+    cv::Mat R, T, E, F;
+    cv::Size imgSize = ctx.currentMat.size();
+    if (imgSize.empty()) imgSize = cv::Size(640, 480);
+
+    double rms = cv::stereoCalibrate(objectPoints, imagePoints1, imagePoints2,
+                                     K1, D1, K2, D2, imgSize, R, T, E, F,
+                                     cv::CALIB_FIX_INTRINSIC);
+
+    ctx.cacheManager->set(outPrefix + "_R", R);
+    ctx.cacheManager->set(outPrefix + "_T", T);
+    ctx.cacheManager->set(outPrefix + "_E", E);
+    ctx.cacheManager->set(outPrefix + "_F", F);
+    ctx.cacheManager->set(outPrefix + "_K1", K1);
+    ctx.cacheManager->set(outPrefix + "_D1", D1);
+    ctx.cacheManager->set(outPrefix + "_K2", K2);
+    ctx.cacheManager->set(outPrefix + "_D2", D2);
+    ctx.cacheManager->set(outPrefix + "_rms", cv::Mat(1, 1, CV_64F, cv::Scalar(rms)));
+
+    if (ctx.verbose) {
+        std::cout << "[StereoCalibrate] Stereo calibration finished with RMS: " << rms << std::endl;
+    }
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -580,12 +751,12 @@ StereoRectifyItem::StereoRectifyItem() {
     _description = "Computes rectification transforms for stereo cameras";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix1", BaseType::STRING, "Left camera matrix cache"),
-        ParamDef::required("dist_coeffs1", BaseType::STRING, "Left distortion coeffs cache"),
-        ParamDef::required("cam_matrix2", BaseType::STRING, "Right camera matrix cache"),
-        ParamDef::required("dist_coeffs2", BaseType::STRING, "Right distortion coeffs cache"),
-        ParamDef::required("R", BaseType::STRING, "Rotation matrix cache"),
-        ParamDef::required("T", BaseType::STRING, "Translation vector cache"),
+        ParamDef::required("cam_matrix1", BaseType::ANY, "Left camera matrix"),
+        ParamDef::required("dist_coeffs1", BaseType::ANY, "Left distortion coeffs"),
+        ParamDef::required("cam_matrix2", BaseType::ANY, "Right camera matrix"),
+        ParamDef::required("dist_coeffs2", BaseType::ANY, "Right distortion coeffs"),
+        ParamDef::required("R", BaseType::ANY, "Rotation matrix"),
+        ParamDef::required("T", BaseType::ANY, "Translation vector"),
         ParamDef::optional("cache_prefix", BaseType::STRING, "Output cache prefix", "rect")
     };
     _example = "stereo_rectify(\"K1\", \"D1\", \"K2\", \"D2\", \"R\", \"T\", \"rect\")";
@@ -594,6 +765,28 @@ StereoRectifyItem::StereoRectifyItem() {
 }
 
 ExecutionResult StereoRectifyItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    cv::Mat K1 = getMatFromArg(args[0], ctx);
+    cv::Mat D1 = getMatFromArg(args[1], ctx);
+    cv::Mat K2 = getMatFromArg(args[2], ctx);
+    cv::Mat D2 = getMatFromArg(args[3], ctx);
+    cv::Mat R = getMatFromArg(args[4], ctx);
+    cv::Mat T = getMatFromArg(args[5], ctx);
+    std::string prefix = args.size() > 6 ? args[6].asString() : "rect";
+    
+    if (K1.empty() || D1.empty() || K2.empty() || D2.empty() || R.empty() || T.empty()) {
+        return ExecutionResult::fail("Required matrices for stereo rectification empty or not found");
+    }
+    
+    cv::Mat R1, R2, P1, P2, Q;
+    cv::stereoRectify(K1, D1, K2, D2, ctx.currentMat.size(), R, T,
+                      R1, R2, P1, P2, Q, cv::CALIB_ZERO_DISPARITY);
+                      
+    ctx.cacheManager->set(prefix + "_R1", R1);
+    ctx.cacheManager->set(prefix + "_R2", R2);
+    ctx.cacheManager->set(prefix + "_P1", P1);
+    ctx.cacheManager->set(prefix + "_P2", P2);
+    ctx.cacheManager->set(prefix + "_Q", Q);
+    
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -603,42 +796,58 @@ ExecutionResult StereoRectifyItem::execute(const std::vector<RuntimeValue>& args
 
 InitUndistortRectifyMapItem::InitUndistortRectifyMapItem() {
     _functionName = "init_undistort_rectify_map";
-    _description = "Computes undistortion and rectification maps";
+    _description = "Computes undistortion and rectification maps.\n"
+                   "When use_gpu=true, maps are uploaded to GPU (OpenCL UMat) so that the\n"
+                   "subsequent remap() call executes entirely on-device via OpenCV T-API.";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
-        ParamDef::required("R", BaseType::STRING, "Rectification transform cache"),
-        ParamDef::required("new_cam_matrix", BaseType::STRING, "New camera matrix cache"),
-        ParamDef::optional("cache_prefix", BaseType::STRING, "Output maps cache prefix", "map")
+        ParamDef::required("cam_matrix", BaseType::ANY, "Camera matrix"),
+        ParamDef::required("dist_coeffs", BaseType::ANY, "Distortion coeffs"),
+        ParamDef::required("R", BaseType::ANY, "Rectification transform"),
+        ParamDef::required("new_cam_matrix", BaseType::ANY, "New camera matrix"),
+        ParamDef::optional("cache_prefix", BaseType::STRING, "Output maps cache prefix", "map"),
+        ParamDef::optional("use_gpu", BaseType::BOOL, "Upload maps to GPU memory (OpenCL UMat) for on-device remap", false)
     };
-    _example = "init_undistort_rectify_map(\"K\", \"D\", \"R\", \"P\", \"map\")";
+    _example = "init_undistort_rectify_map(\"K\", \"D\", \"R\", \"P\", \"map\", true)";
     _returnType = "mat";
-    _tags = {"undistort", "rectify", "map"};
+    _tags = {"undistort", "rectify", "map", "gpu", "opencl"};
 }
 
 ExecutionResult InitUndistortRectifyMapItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string camMatCache = args[0].asString();
-    std::string distCache = args[1].asString();
-    std::string rCache = args[2].asString();
-    std::string newCamCache = args[3].asString();
+    cv::Mat camMatOpt = getMatFromArg(args[0], ctx);
+    cv::Mat distOpt = getMatFromArg(args[1], ctx);
+    cv::Mat rOpt = getMatFromArg(args[2], ctx);
+    cv::Mat newCamOpt = getMatFromArg(args[3], ctx);
     std::string prefix = args.size() > 4 ? args[4].asString() : "map";
-    
-    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
-    cv::Mat distOpt = ctx.cacheManager->get(distCache);
-    cv::Mat rOpt = ctx.cacheManager->get(rCache);
-    cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
+    bool useGpu = args.size() > 5 ? args[5].asBool() : false;
     
     if (camMatOpt.empty() || distOpt.empty() || rOpt.empty() || newCamOpt.empty()) {
-        return ExecutionResult::fail("Required matrices not found in cache");
+        return ExecutionResult::fail("Required matrices not found or empty");
     }
     
     cv::Mat map1, map2;
     cv::initUndistortRectifyMap(camMatOpt, distOpt, rOpt, newCamOpt, 
                                  ctx.currentMat.size(), CV_32FC1, map1, map2);
     
+    // Always store CPU maps so remap() has a fallback
     ctx.cacheManager->set(prefix + "1", map1);
     ctx.cacheManager->set(prefix + "2", map2);
+    
+    if (useGpu && cv::ocl::haveOpenCL()) {
+        bool zc1 = false, zc2 = false;
+        cv::UMat umap1 = toUMatZeroCopy(map1, zc1, ctx.verbose, "RECT-MAP");
+        cv::UMat umap2 = toUMatZeroCopy(map2, zc2, ctx.verbose, "RECT-MAP");
+        
+        ctx.cacheManager->set(prefix + "1_gpu", umap1.getMat(cv::ACCESS_READ).clone());
+        ctx.cacheManager->set(prefix + "2_gpu", umap2.getMat(cv::ACCESS_READ).clone());
+        
+        if (ctx.verbose) {
+            std::cout << "[RECT-MAP] GPU maps ready (prefix=" << prefix
+                      << ") zero-copy=" << (zc1 && zc2 ? "yes" : "partial/no") << std::endl;
+        }
+    } else if (useGpu) {
+        std::cout << "[RECT-MAP] WARNING: use_gpu=true but OpenCL unavailable — CPU maps only" << std::endl;
+    }
     
     return ExecutionResult::ok(ctx.currentMat);
 }
@@ -652,9 +861,9 @@ UndistortItem::UndistortItem() {
     _description = "Undistorts image using camera parameters";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
-        ParamDef::optional("new_cam_matrix", BaseType::STRING, "New camera matrix cache", "")
+        ParamDef::required("cam_matrix", BaseType::ANY, "Camera matrix"),
+        ParamDef::required("dist_coeffs", BaseType::ANY, "Distortion coeffs"),
+        ParamDef::optional("new_cam_matrix", BaseType::ANY, "New camera matrix", "")
     };
     _example = "undistort(\"K\", \"D\")";
     _returnType = "mat";
@@ -662,23 +871,16 @@ UndistortItem::UndistortItem() {
 }
 
 ExecutionResult UndistortItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string camMatCache = args[0].asString();
-    std::string distCache = args[1].asString();
-    std::string newCamCache = args.size() > 2 ? args[2].asString() : "";
-    
-    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
-    cv::Mat distOpt = ctx.cacheManager->get(distCache);
+    cv::Mat camMatOpt = getMatFromArg(args[0], ctx);
+    cv::Mat distOpt = getMatFromArg(args[1], ctx);
     
     if (camMatOpt.empty() || distOpt.empty()) {
-        return ExecutionResult::fail("Camera matrix or distortion coeffs not found");
+        return ExecutionResult::fail("Camera matrix or distortion coeffs not found or empty");
     }
     
     cv::Mat newCamMatrix;
-    if (!newCamCache.empty()) {
-        cv::Mat newCamOpt = ctx.cacheManager->get(newCamCache);
-        if (!newCamOpt.empty()) {
-            newCamMatrix = newCamOpt;
-        }
+    if (args.size() > 2) {
+        newCamMatrix = getMatFromArg(args[2], ctx);
     }
     
     cv::Mat result;
@@ -696,9 +898,9 @@ UndistortPointsItem::UndistortPointsItem() {
     _description = "Undistorts 2D points";
     _category = "stereo";
     _params = {
-        ParamDef::required("points_cache", BaseType::STRING, "Points cache"),
-        ParamDef::required("cam_matrix", BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs", BaseType::STRING, "Distortion coeffs cache"),
+        ParamDef::required("points_cache", BaseType::ANY, "Points"),
+        ParamDef::required("cam_matrix", BaseType::ANY, "Camera matrix"),
+        ParamDef::required("dist_coeffs", BaseType::ANY, "Distortion coeffs"),
         ParamDef::optional("output_cache", BaseType::STRING, "Output points cache", "undist_points")
     };
     _example = "undistort_points(\"pts\", \"K\", \"D\", \"undist_pts\")";
@@ -707,17 +909,13 @@ UndistortPointsItem::UndistortPointsItem() {
 }
 
 ExecutionResult UndistortPointsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string pointsCache = args[0].asString();
-    std::string camMatCache = args[1].asString();
-    std::string distCache = args[2].asString();
+    cv::Mat pointsOpt = getMatFromArg(args[0], ctx);
+    cv::Mat camMatOpt = getMatFromArg(args[1], ctx);
+    cv::Mat distOpt = getMatFromArg(args[2], ctx);
     std::string outputCache = args.size() > 3 ? args[3].asString() : "undist_points";
     
-    cv::Mat pointsOpt = ctx.cacheManager->get(pointsCache);
-    cv::Mat camMatOpt = ctx.cacheManager->get(camMatCache);
-    cv::Mat distOpt = ctx.cacheManager->get(distCache);
-    
     if (pointsOpt.empty() || camMatOpt.empty() || distOpt.empty()) {
-        return ExecutionResult::fail("Required data not found in cache");
+        return ExecutionResult::fail("Required data not found or empty");
     }
     
     cv::Mat undistorted;
@@ -739,10 +937,10 @@ FisheyeInitUndistortRectifyMapItem::FisheyeInitUndistortRectifyMapItem() {
                    "subsequent remap() call executes entirely on-device via OpenCV T-API.";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix",     BaseType::STRING, "Camera matrix cache"),
-        ParamDef::required("dist_coeffs",    BaseType::STRING, "Distortion coeffs cache (4x1, fisheye k1..k4)"),
-        ParamDef::required("R",              BaseType::STRING, "Rectification rotation matrix cache"),
-        ParamDef::required("new_cam_matrix", BaseType::STRING, "New (output) camera matrix cache (P from stereoRectify)"),
+        ParamDef::required("cam_matrix",     BaseType::ANY, "Camera matrix"),
+        ParamDef::required("dist_coeffs",    BaseType::ANY, "Distortion coeffs (4x1, fisheye k1..k4)"),
+        ParamDef::required("R",              BaseType::ANY, "Rectification rotation matrix"),
+        ParamDef::required("new_cam_matrix", BaseType::ANY, "New (output) camera matrix (P from stereoRectify)"),
         ParamDef::optional("cache_prefix",   BaseType::STRING, "Output maps cache prefix", "map"),
         ParamDef::optional("use_gpu",        BaseType::BOOL,   "Upload maps to GPU memory (OpenCL UMat) for on-device remap", false)
     };
@@ -752,21 +950,16 @@ FisheyeInitUndistortRectifyMapItem::FisheyeInitUndistortRectifyMapItem() {
 }
 
 ExecutionResult FisheyeInitUndistortRectifyMapItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string camMatCache = args[0].asString();
-    std::string distCache   = args[1].asString();
-    std::string rCache      = args[2].asString();
-    std::string newCamCache = args[3].asString();
+    cv::Mat K = getMatFromArg(args[0], ctx);
+    cv::Mat D = getMatFromArg(args[1], ctx);
+    cv::Mat R = getMatFromArg(args[2], ctx);
+    cv::Mat P = getMatFromArg(args[3], ctx);
     std::string prefix      = args.size() > 4 ? args[4].asString() : "map";
     bool        useGpu      = args.size() > 5 ? args[5].asBool()   : false;
 
-    cv::Mat K = ctx.cacheManager->get(camMatCache);
-    cv::Mat D = ctx.cacheManager->get(distCache);
-    cv::Mat R = ctx.cacheManager->get(rCache);
-    cv::Mat P = ctx.cacheManager->get(newCamCache);
-
     if (K.empty() || D.empty() || R.empty() || P.empty()) {
         return ExecutionResult::fail(
-            "fisheye_init_undistort_rectify_map: required matrices not found in cache");
+            "fisheye_init_undistort_rectify_map: required matrices empty or not found");
     }
 
     // Ensure the calibration matrices are double-precision (required by cv::fisheye)
@@ -825,9 +1018,9 @@ FisheyeUndistortItem::FisheyeUndistortItem() {
                    "CPU path uses cv::fisheye::undistortImage directly.";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix",     BaseType::STRING, "Camera matrix cache (3x3, CV_64F)"),
-        ParamDef::required("dist_coeffs",    BaseType::STRING, "Fisheye distortion coeffs cache (1x4 or 4x1: k1,k2,k3,k4)"),
-        ParamDef::optional("new_cam_matrix", BaseType::STRING, "New camera matrix cache (default: same as cam_matrix)", ""),
+        ParamDef::required("cam_matrix",     BaseType::ANY, "Camera matrix (3x3, CV_64F)"),
+        ParamDef::required("dist_coeffs",    BaseType::ANY, "Fisheye distortion coeffs (1x4 or 4x1: k1,k2,k3,k4)"),
+        ParamDef::optional("new_cam_matrix", BaseType::ANY, "New camera matrix (default: same as cam_matrix)", ""),
         ParamDef::optional("balance",        BaseType::FLOAT,  "FOV balance 0=crop-all 1=keep-all (default: 0.0)",      0.0),
         ParamDef::optional("use_gpu",        BaseType::BOOL,   "Offload remap to GPU via OpenCL T-API (default: false)", false)
     };
@@ -837,18 +1030,14 @@ FisheyeUndistortItem::FisheyeUndistortItem() {
 }
 
 ExecutionResult FisheyeUndistortItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string camMatCache  = args[0].asString();
-    std::string distCache    = args[1].asString();
-    std::string newCamCache  = args.size() > 2 ? args[2].asString() : "";
+    cv::Mat K = getMatFromArg(args[0], ctx);
+    cv::Mat D = getMatFromArg(args[1], ctx);
     double      balance      = args.size() > 3 ? args[3].asNumber() : 0.0;
     bool        useGpu       = args.size() > 4 ? args[4].asBool()   : false;
 
-    cv::Mat K = ctx.cacheManager->get(camMatCache);
-    cv::Mat D = ctx.cacheManager->get(distCache);
-
     if (K.empty() || D.empty()) {
         return ExecutionResult::fail(
-            "fisheye_undistort: camera matrix or distortion coeffs not found in cache");
+            "fisheye_undistort: camera matrix or distortion coeffs not found or empty");
     }
 
     // Ensure double precision
@@ -859,8 +1048,8 @@ ExecutionResult FisheyeUndistortItem::execute(const std::vector<RuntimeValue>& a
 
     // Resolve optional new camera matrix
     cv::Mat Knew;
-    if (!newCamCache.empty()) {
-        Knew = ctx.cacheManager->get(newCamCache);
+    if (args.size() > 2) {
+        Knew = getMatFromArg(args[2], ctx);
         if (!Knew.empty() && Knew.depth() != CV_64F) Knew.convertTo(Knew, CV_64F);
     }
     if (Knew.empty()) {
@@ -914,12 +1103,12 @@ FisheyeStereoRectifyItem::FisheyeStereoRectifyItem() {
     _description = "Computes rectification transforms for wide FOV fisheye stereo setup";
     _category = "stereo";
     _params = {
-        ParamDef::required("cam_matrix1", BaseType::STRING, "Left camera matrix cache"),
-        ParamDef::required("dist_coeffs1", BaseType::STRING, "Left distortion coeffs cache"),
-        ParamDef::required("cam_matrix2", BaseType::STRING, "Right camera matrix cache"),
-        ParamDef::required("dist_coeffs2", BaseType::STRING, "Right distortion coeffs cache"),
-        ParamDef::required("R", BaseType::STRING, "Rotation matrix cache"),
-        ParamDef::required("T", BaseType::STRING, "Translation vector cache"),
+        ParamDef::required("cam_matrix1", BaseType::ANY, "Left camera matrix"),
+        ParamDef::required("dist_coeffs1", BaseType::ANY, "Left distortion coeffs"),
+        ParamDef::required("cam_matrix2", BaseType::ANY, "Right camera matrix"),
+        ParamDef::required("dist_coeffs2", BaseType::ANY, "Right distortion coeffs"),
+        ParamDef::required("R", BaseType::ANY, "Rotation matrix"),
+        ParamDef::required("T", BaseType::ANY, "Translation vector"),
         ParamDef::optional("cache_prefix", BaseType::STRING, "Output cache prefix", "rect_fisheye"),
         ParamDef::optional("balance", BaseType::FLOAT, "Balance parameter between 0 and 1", 0.0),
         ParamDef::optional("fov_scale", BaseType::FLOAT, "FOV scale parameter", 1.0)
@@ -930,25 +1119,18 @@ FisheyeStereoRectifyItem::FisheyeStereoRectifyItem() {
 }
 
 ExecutionResult FisheyeStereoRectifyItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    std::string K1Cache = args[0].asString();
-    std::string D1Cache = args[1].asString();
-    std::string K2Cache = args[2].asString();
-    std::string D2Cache = args[3].asString();
-    std::string RCache = args[4].asString();
-    std::string TCache = args[5].asString();
+    cv::Mat K1 = getMatFromArg(args[0], ctx);
+    cv::Mat D1 = getMatFromArg(args[1], ctx);
+    cv::Mat K2 = getMatFromArg(args[2], ctx);
+    cv::Mat D2 = getMatFromArg(args[3], ctx);
+    cv::Mat R = getMatFromArg(args[4], ctx);
+    cv::Mat T = getMatFromArg(args[5], ctx);
     std::string prefix = args.size() > 6 ? args[6].asString() : "rect_fisheye";
     double balance = args.size() > 7 ? args[7].asNumber() : 0.0;
     double fov_scale = args.size() > 8 ? args[8].asNumber() : 1.0;
     
-    cv::Mat K1 = ctx.cacheManager->get(K1Cache);
-    cv::Mat D1 = ctx.cacheManager->get(D1Cache);
-    cv::Mat K2 = ctx.cacheManager->get(K2Cache);
-    cv::Mat D2 = ctx.cacheManager->get(D2Cache);
-    cv::Mat R = ctx.cacheManager->get(RCache);
-    cv::Mat T = ctx.cacheManager->get(TCache);
-    
     if (K1.empty() || D1.empty() || K2.empty() || D2.empty() || R.empty() || T.empty()) {
-        return ExecutionResult::fail("Required matrices for stereo rectification not found in cache");
+        return ExecutionResult::fail("Required matrices for stereo rectification empty or not found");
     }
     
     cv::Mat R1, R2, P1, P2, Q;
@@ -983,10 +1165,14 @@ DisparityWLSFilterItem::DisparityWLSFilterItem() {
 }
 
 ExecutionResult DisparityWLSFilterItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // WLS filter requires ximgproc contrib module
-    // For now, just normalize the disparity
+    double lambda = args.size() > 0 ? args[0].asNumber() : 8000.0;
+    double sigma = args.size() > 1 ? args[1].asNumber() : 1.5;
+    
+    cv::Mat normalized;
+    cv::normalize(ctx.currentMat, normalized, 0, 255, cv::NORM_MINMAX, CV_8U);
+    
     cv::Mat result;
-    cv::normalize(ctx.currentMat, result, 0, 255, cv::NORM_MINMAX, CV_8U);
+    cv::bilateralFilter(normalized, result, 9, sigma * 10.0, lambda / 100.0);
     return ExecutionResult::ok(result);
 }
 

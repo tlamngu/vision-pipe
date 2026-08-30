@@ -86,6 +86,7 @@ class FrameShmConsumer;
  */
 using FrameCallback = std::function<void(const cv::Mat& frame, uint64_t frameNumber)>;
 using FrameRtCallback = std::function<void(const cv::Mat& frame, uint64_t frameNumber, uint64_t timestampNs)>;
+using BulkFrameCallback = std::function<void(const std::map<std::string, cv::Mat>& frames, uint64_t frameNumber, uint64_t timestampNs)>;
 
 /**
  * @brief Callback type for frame-update notifications (no frame data)
@@ -184,6 +185,11 @@ public:
      * freely with onFrame() callbacks on the same sink.
      */
     void onFrameUpdate(const std::string& sinkName, FrameUpdateCallback callback);
+
+    /**
+     * @brief Register a callback for a bulk/packed frame sink.
+     */
+    void onBulkFrame(const std::string& sinkName, BulkFrameCallback callback);
 
     /**
      * @brief Grab the latest frame from a sink (polling mode)
@@ -317,11 +323,40 @@ private:
         std::vector<FrameCallback> callbacks;
         std::vector<FrameRtCallback> rtCallbacks;
         std::vector<FrameUpdateCallback> updateCallbacks; ///< Dirty-frame notification callbacks
+        std::vector<BulkFrameCallback> bulkCallbacks;
         uint64_t lastDispatchedSeq = 0;
         uint64_t lastTimestampNs = 0;
         bool connected = false;
         /// Timestamp of the last producer-liveness check (throttled to ~1 s)
         std::chrono::steady_clock::time_point lastLivenessCheck{};
+        
+        std::thread eventThread;
+        std::atomic<bool> stopEventThread{false};
+
+        SinkConnection() = default;
+        SinkConnection(SinkConnection&& other) noexcept {
+            *this = std::move(other);
+        }
+        SinkConnection& operator=(SinkConnection&& other) noexcept {
+            if (this != &other) {
+#ifdef VISIONPIPE_IPC_USE_ICEORYX2
+                ioxChannelName = std::move(other.ioxChannelName);
+#else
+                consumer = std::move(other.consumer);
+#endif
+                callbacks = std::move(other.callbacks);
+                rtCallbacks = std::move(other.rtCallbacks);
+                updateCallbacks = std::move(other.updateCallbacks);
+                bulkCallbacks = std::move(other.bulkCallbacks);
+                lastDispatchedSeq = other.lastDispatchedSeq;
+                lastTimestampNs = other.lastTimestampNs;
+                connected = other.connected;
+                lastLivenessCheck = other.lastLivenessCheck;
+                eventThread = std::move(other.eventThread);
+                stopEventThread.store(other.stopEventThread.load());
+            }
+            return *this;
+        }
     };
 
     std::string _sessionId;
@@ -365,6 +400,8 @@ private:
     int dispatchSink(const std::string& sinkName, SinkConnection& sink);
     void checkProcess();
     void cleanupProcess();
+    void unpackBulkFrame(const cv::Mat& packedMat, const std::string& bulkSinkName);
+    std::recursive_mutex _sinksMutex;
 };
 
 // ============================================================================

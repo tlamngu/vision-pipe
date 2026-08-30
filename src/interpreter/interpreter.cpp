@@ -213,6 +213,9 @@ void Interpreter::executeStatement(std::shared_ptr<Statement> stmt) {
         case ASTNodeType::GLOBAL_STMT:
             execGlobalPromote(static_cast<GlobalStmt*>(stmt.get()));
             break;
+        case ASTNodeType::PROMOTE_STMT:
+            execPromote(static_cast<PromoteStmt*>(stmt.get()));
+            break;
         case ASTNodeType::IF_STMT:
             execIf(static_cast<IfStmt*>(stmt.get()));
             break;
@@ -2185,6 +2188,27 @@ void Interpreter::execGlobalPromote(GlobalStmt* stmt) {
         _cacheManager.set(stmt->cacheId, mat.clone(), true);  // true = global
     } else if (_config.strictMode) {
         reportError("Cache entry not found for global promotion: " + stmt->cacheId, stmt->location);
+    }
+}
+
+void Interpreter::execPromote(PromoteStmt* stmt) {
+    if (stmt->isCache) {
+        // promote "cache_id" — promote a local cache entry to the global cache store.
+        cv::Mat mat = _cacheManager.get(stmt->name);
+        if (!mat.empty()) {
+            _cacheManager.set(stmt->name, mat.clone(), true);  // true = global
+        } else if (_config.strictMode) {
+            reportError("Cache entry not found for promotion: " + stmt->name, stmt->location);
+        }
+    } else {
+        // promote varname — promote a local variable to the global variable scope.
+        _globalVarNames.insert(stmt->name);
+        if (hasLocalVariable(stmt->name)) {
+            RuntimeValue val = getLocalVariable(stmt->name);
+            setVariable(stmt->name, val); // Write back to global scope
+        } else if (_config.strictMode) {
+            reportError("Local variable not found for promotion: " + stmt->name, stmt->location);
+        }
     }
 }
 

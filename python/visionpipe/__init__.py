@@ -155,6 +155,34 @@ class Session:
 
         self._raw.on_frame_rt(sink_name, wrapped_callback)
 
+    def on_bulk_frame(
+        self,
+        sink_name: str,
+        callback: Callable[[dict[str, VisionPipeFrame], int], None],
+    ) -> None:
+        """
+        Register a callback for bulk/packed frames from a named bulk sink.
+
+        The callback receives a dictionary mapping frame names to their
+        corresponding :class:`VisionPipeFrame` instances (with ``.time`` set)
+        and the frame sequence number.
+
+        Args:
+            sink_name: Name matching a ``bulk_frame_sink_rt("name")`` in the .vsp script.
+            callback:  ``callback(frames: dict[str, VisionPipeFrame], seq: int) -> None``
+        """
+        def wrapped_callback(
+            frames: dict[str, np.ndarray], seq: int, timestamp_ns: int
+        ) -> None:
+            time_val = float(timestamp_ns) / 1e9
+            wrapped_dict = {
+                name: VisionPipeFrame(frame, time_val)
+                for name, frame in frames.items()
+            }
+            callback(wrapped_dict, seq)
+
+        self._raw.on_bulk_frame(sink_name, wrapped_callback)
+
     # ----------------------------------------------------------------
     # Delegate everything else to the raw C++ Session
     # ----------------------------------------------------------------

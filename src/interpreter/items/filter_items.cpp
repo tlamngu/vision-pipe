@@ -322,16 +322,25 @@ Filter2DItem::Filter2DItem() {
 }
 
 ExecutionResult Filter2DItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // For now, use preset kernels - full array support would need more work
+    if (args.empty() || args[0].type != BaseType::ARRAY) {
+        return ExecutionResult::fail("filter2d requires a kernel array");
+    }
+    
+    std::vector<RuntimeValue> kArray = args[0].asArray();
+    int ksize = args.size() > 1 ? static_cast<int>(args[1].asNumber()) : 3;
     double delta = args.size() > 2 ? args[2].asNumber() : 0.0;
     int ddepth = args.size() > 3 ? static_cast<int>(args[3].asNumber()) : -1;
     
-    // Default sharpening kernel
-    cv::Mat kernel = cv::Mat_<float>({3, 3}, {
-        0, -1, 0,
-        -1, 5, -1,
-        0, -1, 0
-    });
+    if (kArray.empty() || kArray.size() != static_cast<size_t>(ksize * ksize)) {
+        return ExecutionResult::fail("Kernel array size (" + std::to_string(kArray.size()) + ") does not match ksize * ksize (" + std::to_string(ksize * ksize) + ")");
+    }
+    
+    cv::Mat kernel(ksize, ksize, CV_32F);
+    for (int i = 0; i < ksize; ++i) {
+        for (int j = 0; j < ksize; ++j) {
+            kernel.at<float>(i, j) = static_cast<float>(kArray[i * ksize + j].asNumber());
+        }
+    }
     
     cv::Mat result;
     cv::filter2D(ctx.currentMat, result, ddepth, kernel, cv::Point(-1,-1), delta);
@@ -358,10 +367,27 @@ SepFilter2DItem::SepFilter2DItem() {
 }
 
 ExecutionResult SepFilter2DItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Default Gaussian-like separable kernel
-    cv::Mat kernelX = cv::Mat_<float>({1, 3}, {1, 2, 1});
-    cv::Mat kernelY = cv::Mat_<float>({1, 3}, {1, 2, 1});
+    if (args.size() < 2 || args[0].type != BaseType::ARRAY || args[1].type != BaseType::ARRAY) {
+        return ExecutionResult::fail("sep_filter2d requires kernel_x and kernel_y arrays");
+    }
+    
+    std::vector<RuntimeValue> kxArray = args[0].asArray();
+    std::vector<RuntimeValue> kyArray = args[1].asArray();
     int ddepth = args.size() > 2 ? static_cast<int>(args[2].asNumber()) : -1;
+    
+    if (kxArray.empty() || kyArray.empty()) {
+        return ExecutionResult::fail("Separable kernels cannot be empty");
+    }
+    
+    cv::Mat kernelX(1, static_cast<int>(kxArray.size()), CV_32F);
+    for (size_t i = 0; i < kxArray.size(); ++i) {
+        kernelX.at<float>(0, static_cast<int>(i)) = static_cast<float>(kxArray[i].asNumber());
+    }
+    
+    cv::Mat kernelY(static_cast<int>(kyArray.size()), 1, CV_32F);
+    for (size_t i = 0; i < kyArray.size(); ++i) {
+        kernelY.at<float>(static_cast<int>(i), 0) = static_cast<float>(kyArray[i].asNumber());
+    }
     
     cv::Mat result;
     cv::sepFilter2D(ctx.currentMat, result, ddepth, kernelX, kernelY);

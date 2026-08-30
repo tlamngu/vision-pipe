@@ -16,13 +16,15 @@ namespace visionpipe {
  */
 class ParseError : public std::runtime_error {
 public:
-    ParseError(const std::string& message, const SourceLocation& loc);
-    ParseError(const std::string& message, const Token& token);
+    ParseError(const std::string& message, const SourceLocation& loc, const std::string& suggestion = "");
+    ParseError(const std::string& message, const Token& token, const std::string& suggestion = "");
     
     const SourceLocation& location() const { return _location; }
+    const std::string& suggestion() const { return _suggestion; }
     
 private:
     SourceLocation _location;
+    std::string _suggestion;
 };
 
 /**
@@ -145,6 +147,7 @@ private:
     std::shared_ptr<Statement> useStatement();
     std::shared_ptr<Statement> cacheStatement();
     std::shared_ptr<Statement> globalPromoteStatement();
+    std::shared_ptr<Statement> promoteStatement();
     std::shared_ptr<Statement> ifStatement();
     std::shared_ptr<Statement> whileStatement();
     std::shared_ptr<Statement> returnStatement();

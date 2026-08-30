@@ -106,6 +106,7 @@ find_package(OpenCV COMPONENTS
     # xphoto
     video
     objdetect
+    tracking
 )
 
 if(NOT OpenCV_FOUND)

@@ -5,6 +5,25 @@
 
 namespace visionpipe {
 
+static std::vector<cv::Point2f> getPointsFromArg(const RuntimeValue& val) {
+    std::vector<cv::Point2f> pts;
+    if (val.type != BaseType::ARRAY) return pts;
+    auto arr = val.asArray();
+    pts.reserve(arr.size());
+    for (const auto& elem : arr) {
+        if (elem.type == BaseType::ARRAY) {
+            auto sub = elem.asArray();
+            if (sub.size() >= 2) {
+                pts.push_back(cv::Point2f(
+                    static_cast<float>(sub[0].asNumber()),
+                    static_cast<float>(sub[1].asNumber())
+                ));
+            }
+        }
+    }
+    return pts;
+}
+
 // ---------------------------------------------------------------------------
 // Zero-copy UMat helper — see stereo_items.cpp for full explanation.
 // On ARM unified-memory SoCs getUMat() wraps the CPU buffer with
@@ -421,20 +440,20 @@ GetAffineTransformItem::GetAffineTransformItem() {
 }
 
 ExecutionResult GetAffineTransformItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Simplified - in full implementation would parse point arrays
+    if (args.size() < 2) {
+        return ExecutionResult::fail("get_affine_transform requires src_points and dst_points");
+    }
+    
+    std::vector<cv::Point2f> srcPts = getPointsFromArg(args[0]);
+    std::vector<cv::Point2f> dstPts = getPointsFromArg(args[1]);
     std::string cacheId = args.size() > 2 ? args[2].asString() : "affine_matrix";
     
-    // Default identity-like transform
-    cv::Point2f srcTri[3] = {
-        cv::Point2f(0, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, 0),
-        cv::Point2f(0, ctx.currentMat.rows - 1)
-    };
-    cv::Point2f dstTri[3] = {
-        cv::Point2f(0, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, 0),
-        cv::Point2f(0, ctx.currentMat.rows - 1)
-    };
+    if (srcPts.size() < 3 || dstPts.size() < 3) {
+        return ExecutionResult::fail("get_affine_transform requires at least 3 source and destination points");
+    }
+    
+    cv::Point2f srcTri[3] = { srcPts[0], srcPts[1], srcPts[2] };
+    cv::Point2f dstTri[3] = { dstPts[0], dstPts[1], dstPts[2] };
     
     cv::Mat warpMat = cv::getAffineTransform(srcTri, dstTri);
     ctx.cacheManager->set(cacheId, warpMat);
@@ -461,21 +480,20 @@ GetPerspectiveTransformItem::GetPerspectiveTransformItem() {
 }
 
 ExecutionResult GetPerspectiveTransformItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    if (args.size() < 2) {
+        return ExecutionResult::fail("get_perspective_transform requires src_points and dst_points");
+    }
+    
+    std::vector<cv::Point2f> srcPts = getPointsFromArg(args[0]);
+    std::vector<cv::Point2f> dstPts = getPointsFromArg(args[1]);
     std::string cacheId = args.size() > 2 ? args[2].asString() : "perspective_matrix";
     
-    // Default identity
-    cv::Point2f srcQuad[4] = {
-        cv::Point2f(0, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, ctx.currentMat.rows - 1),
-        cv::Point2f(0, ctx.currentMat.rows - 1)
-    };
-    cv::Point2f dstQuad[4] = {
-        cv::Point2f(0, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, 0),
-        cv::Point2f(ctx.currentMat.cols - 1, ctx.currentMat.rows - 1),
-        cv::Point2f(0, ctx.currentMat.rows - 1)
-    };
+    if (srcPts.size() < 4 || dstPts.size() < 4) {
+        return ExecutionResult::fail("get_perspective_transform requires at least 4 source and destination points");
+    }
+    
+    cv::Point2f srcQuad[4] = { srcPts[0], srcPts[1], srcPts[2], srcPts[3] };
+    cv::Point2f dstQuad[4] = { dstPts[0], dstPts[1], dstPts[2], dstPts[3] };
     
     cv::Mat perspMat = cv::getPerspectiveTransform(srcQuad, dstQuad);
     ctx.cacheManager->set(cacheId, perspMat);
@@ -945,8 +963,65 @@ MosaicItem::MosaicItem() {
 }
 
 ExecutionResult MosaicItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Placeholder - needs array support for full implementation
-    return ExecutionResult::ok(ctx.currentMat);
+    if (args.empty() || args[0].type != BaseType::ARRAY) {
+        return ExecutionResult::fail("mosaic requires an array of cache IDs");
+    }
+    
+    std::vector<RuntimeValue> cacheIds = args[0].asArray();
+    int cols = args.size() > 1 ? static_cast<int>(args[1].asNumber()) : -1;
+    int cellWidth = args.size() > 2 ? static_cast<int>(args[2].asNumber()) : -1;
+    int cellHeight = args.size() > 3 ? static_cast<int>(args[3].asNumber()) : -1;
+    
+    std::vector<cv::Mat> validImages;
+    for (const auto& val : cacheIds) {
+        cv::Mat img = ctx.cacheManager->get(val.asString());
+        if (!img.empty()) {
+            validImages.push_back(img);
+        }
+    }
+    
+    if (validImages.empty()) {
+        return ExecutionResult::ok(ctx.currentMat);
+    }
+    
+    if (cellWidth <= 0 || cellHeight <= 0) {
+        cellWidth = validImages[0].cols;
+        cellHeight = validImages[0].rows;
+    }
+    
+    int n = static_cast<int>(validImages.size());
+    if (cols <= 0) {
+        cols = static_cast<int>(std::ceil(std::sqrt(n)));
+    }
+    int rows = (n + cols - 1) / cols;
+    
+    int type = validImages[0].type();
+    cv::Mat canvas = cv::Mat::zeros(rows * cellHeight, cols * cellWidth, type);
+    
+    for (int i = 0; i < n; ++i) {
+        int r = i / cols;
+        int c = i % cols;
+        
+        cv::Mat cellImg = validImages[i];
+        if (cellImg.cols != cellWidth || cellImg.rows != cellHeight || cellImg.type() != type) {
+            cv::Mat resized;
+            if (cellImg.channels() != canvas.channels()) {
+                if (canvas.channels() == 3) {
+                    cv::cvtColor(cellImg, resized, cv::COLOR_GRAY2BGR);
+                } else {
+                    cv::cvtColor(cellImg, resized, cv::COLOR_BGR2GRAY);
+                }
+            } else {
+                resized = cellImg;
+            }
+            cv::resize(resized, resized, cv::Size(cellWidth, cellHeight));
+            resized.copyTo(canvas(cv::Rect(c * cellWidth, r * cellHeight, cellWidth, cellHeight)));
+        } else {
+            cellImg.copyTo(canvas(cv::Rect(c * cellWidth, r * cellHeight, cellWidth, cellHeight)));
+        }
+    }
+    
+    return ExecutionResult::ok(canvas);
 }
 
 } // namespace visionpipe

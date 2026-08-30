@@ -25,6 +25,7 @@ enum class TokenType {
     KW_END,             // end
     KW_LET,             // let (parameter declaration)
     KW_GLOBAL,          // global (global cache declaration)
+    KW_PROMOTE,         // promote (promote local variable/cache to global scope)
     KW_CACHE,           // cache (explicit cache operation)
     KW_EXEC_SEQ,        // exec_seq (execute sequential)
     KW_EXEC_MULTI,      // exec_multi (execute parallel/threaded)

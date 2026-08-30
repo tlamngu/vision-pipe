@@ -104,6 +104,11 @@ bool iox2FrameWrite(const std::string& name, const cv::Mat& frame, uint64_t time
 bool iox2FrameRead(const std::string& name, cv::Mat& out);
 
 /**
+ * @brief Wait for event notification on the named channel.
+ */
+bool iox2FrameWaitForEvent(const std::string& name, uint64_t& seq);
+
+/**
  * @brief Return the sequence number of the last frame received for a channel.
  *
  * This is the seqNum from the IceoryxFrameMeta of the most recently drained

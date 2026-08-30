@@ -292,13 +292,33 @@ PYBIND11_MODULE(pyvisionpipe, m) {
 
             The callback is invoked whenever the sink produces a new frame but
             does NOT receive the frame data itself.  Call grab_frame() from
-            inside the callback if the pixel data is needed.
-
             The callback signature: callback(seq: int)
 
             Args:
                 sink_name: Name matching a frame_sink("name") in the .vsp script
                 callback: Python callable(seq: int)
+        )pbdoc")
+
+        // on_bulk_frame: register a Python callback for bulk/packed frame sinks
+        .def("on_bulk_frame", [](visionpipe::Session& self, const std::string& sinkName,
+                                 py::function callback) {
+            self.onBulkFrame(sinkName, [callback](const std::map<std::string, cv::Mat>& frames, uint64_t seq, uint64_t timestampNs) {
+                py::gil_scoped_acquire acquire;
+                py::dict py_frames;
+                for (const auto& [name, mat] : frames) {
+                    py_frames[py::cast(name)] = mat_to_numpy(mat);
+                }
+                callback(py_frames, seq, timestampNs);
+            });
+        }, py::arg("sink_name"), py::arg("callback"),
+        R"pbdoc(
+            Register a callback for bulk/packed frames from a named bulk sink.
+
+            The callback signature: callback(frames: dict[str, numpy.ndarray], seq: int, timestamp_ns: int)
+
+            Args:
+                sink_name: Name matching a bulk_frame_sink_rt("name") in the .vsp script
+                callback: Python callable(frames_dict, seq, timestamp_ns)
         )pbdoc")
 
         // spin: blocking dispatch loop (release GIL so other threads can run)

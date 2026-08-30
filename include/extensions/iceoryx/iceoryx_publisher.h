@@ -87,6 +87,9 @@ struct Iox2ChannelSession {
     /** Send the shutdown sentinel (seqNum == UINT64_MAX). */
     virtual void sendShutdown() = 0;
 
+    /** Wait for an event notification and retrieve the sequence number. */
+    virtual bool waitForEvent(uint64_t& seq) = 0;
+
 protected:
     Iox2ChannelSession() = default;
     Iox2ChannelSession(const Iox2ChannelSession&) = delete;

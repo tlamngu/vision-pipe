@@ -206,9 +206,28 @@ MergeChannelsItem::MergeChannelsItem() {
 }
 
 ExecutionResult MergeChannelsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // This needs array support - for now use current mat
-    // Full implementation would iterate over cache IDs
-    return ExecutionResult::ok(ctx.currentMat);
+    if (args.empty() || args[0].type != BaseType::ARRAY) {
+        return ExecutionResult::fail("merge_channels requires an array of cache IDs");
+    }
+    
+    std::vector<RuntimeValue> elements = args[0].asArray();
+    std::vector<cv::Mat> channels;
+    for (const auto& elem : elements) {
+        std::string cacheId = elem.asString();
+        cv::Mat ch = ctx.cacheManager->get(cacheId);
+        if (ch.empty()) {
+            return ExecutionResult::fail("Channel mat not found in cache: " + cacheId);
+        }
+        channels.push_back(ch);
+    }
+    
+    if (channels.empty()) {
+        return ExecutionResult::fail("No channels to merge");
+    }
+    
+    cv::Mat merged;
+    cv::merge(channels, merged);
+    return ExecutionResult::ok(merged);
 }
 
 // ============================================================================
@@ -229,13 +248,37 @@ MixChannelsItem::MixChannelsItem() {
 }
 
 ExecutionResult MixChannelsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Simplified - swap red and blue
-    if (ctx.currentMat.channels() >= 3) {
-        cv::Mat result;
-        cv::cvtColor(ctx.currentMat, result, cv::COLOR_BGR2RGB);
-        return ExecutionResult::ok(result);
+    if (args.empty() || args[0].type != BaseType::ARRAY) {
+        return ExecutionResult::fail("mix_channels requires a from_to array");
     }
-    return ExecutionResult::ok(ctx.currentMat);
+    
+    std::vector<RuntimeValue> fromToArray = args[0].asArray();
+    int outputChannels = args.size() > 1 ? static_cast<int>(args[1].asNumber()) : 3;
+    
+    std::vector<int> fromTo;
+    for (const auto& val : fromToArray) {
+        if (val.type == BaseType::ARRAY) {
+            auto subArr = val.asArray();
+            for (const auto& subVal : subArr) {
+                fromTo.push_back(static_cast<int>(subVal.asNumber()));
+            }
+        } else {
+            fromTo.push_back(static_cast<int>(val.asNumber()));
+        }
+    }
+    
+    if (fromTo.empty() || fromTo.size() % 2 != 0) {
+        return ExecutionResult::fail("from_to array must contain an even number of elements");
+    }
+    
+    cv::Mat result = cv::Mat::zeros(ctx.currentMat.rows, ctx.currentMat.cols, CV_MAKETYPE(ctx.currentMat.depth(), outputChannels));
+    
+    std::vector<cv::Mat> inputs = { ctx.currentMat };
+    std::vector<cv::Mat> outputs = { result };
+    
+    cv::mixChannels(inputs, outputs, fromTo);
+    
+    return ExecutionResult::ok(result);
 }
 
 // ============================================================================
@@ -599,13 +642,27 @@ InRangeItem::InRangeItem() {
 }
 
 ExecutionResult InRangeItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Simplified version - needs full array support
-    cv::Scalar lower(0, 0, 0);
-    cv::Scalar upper(255, 255, 255);
+    cv::Scalar lower(0, 0, 0, 0);
+    cv::Scalar upper(255, 255, 255, 255);
     
-    if (args.size() >= 2 && args[0].isNumeric() && args[1].isNumeric()) {
-        lower = cv::Scalar::all(args[0].asNumber());
-        upper = cv::Scalar::all(args[1].asNumber());
+    if (args.size() >= 2) {
+        if (args[0].type == BaseType::ARRAY) {
+            auto arr = args[0].asArray();
+            for (size_t i = 0; i < std::min(arr.size(), size_t(4)); ++i) {
+                lower[i] = arr[i].asNumber();
+            }
+        } else {
+            lower = cv::Scalar::all(args[0].asNumber());
+        }
+        
+        if (args[1].type == BaseType::ARRAY) {
+            auto arr = args[1].asArray();
+            for (size_t i = 0; i < std::min(arr.size(), size_t(4)); ++i) {
+                upper[i] = arr[i].asNumber();
+            }
+        } else {
+            upper = cv::Scalar::all(args[1].asNumber());
+        }
     }
     
     cv::Mat result;

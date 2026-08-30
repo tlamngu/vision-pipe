@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <atomic>
+#include <memory>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -29,6 +30,8 @@
 #endif
 
 namespace visionpipe {
+
+class TcpEventServer;
 
 // Shared memory segment name prefix
 // On POSIX this becomes "/visionpipe_sink_...", on Windows "Local\\visionpipe_sink_..."
@@ -43,6 +46,24 @@ constexpr size_t MAX_FRAME_BYTES = 3840 * 2160 * 4;
 
 // Magic value to verify shared memory is valid
 constexpr uint32_t SHM_MAGIC = 0x56505346; // "VPSF" = VisionPipe Shared Frame
+
+#pragma pack(push, 1)
+struct BulkHeader {
+    uint32_t magic;       // 0x42554C4B
+    uint32_t numFrames;
+    uint64_t seqNum;
+    uint64_t timestampNs;
+};
+
+struct BulkFrameMeta {
+    int32_t nameLength;
+    int32_t width;
+    int32_t height;
+    int32_t type;
+    int32_t channels;
+    uint64_t dataSize;
+};
+#pragma pack(pop)
 
 /**
  * @brief Header structure in shared memory (placed at the start of the mapped region)
@@ -140,6 +161,7 @@ private:
 #endif
     void* _mapped = nullptr;
     std::string _shmName;
+    std::unique_ptr<TcpEventServer> _tcpServer;
 };
 
 /**

@@ -9,20 +9,116 @@
 // Platform includes
 // ============================================================================
 #if defined(_WIN32)
-  // Windows: CreateFileMapping / MapViewOfFile
-  // (windows.h already included via header)
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
   #include <process.h>   // _getpid()
+  using SocketFd = SOCKET;
+  #define CLOSE_SOCK closesocket
+  #define INVALID_SOCKFD INVALID_SOCKET
 #else
-  // POSIX (Linux + macOS): shm_open / mmap
+  #include <sys/socket.h>
+  #include <netinet/in.h>
+  #include <arpa/inet.h>
+  #include <unistd.h>
   #include <sys/mman.h>
   #include <sys/stat.h>
   #include <fcntl.h>
-  #include <unistd.h>
   #include <cerrno>
   #include <csignal>   // kill()
+  using SocketFd = int;
+  #define CLOSE_SOCK ::close
+  #define INVALID_SOCKFD (-1)
 #endif
+#include <atomic>
+#include <mutex>
+#include <vector>
 
 namespace visionpipe {
+
+class TcpEventServer {
+public:
+    TcpEventServer(const std::string& shmName) {
+        size_t lastUnderscore = shmName.find_last_of('_');
+        std::string sinkName = (lastUnderscore != std::string::npos) ? shmName.substr(lastUnderscore + 1) : shmName;
+        int port = 10000 + (std::hash<std::string>{}(sinkName) % 20000);
+        
+#if defined(_WIN32)
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2,2), &wsa);
+#endif
+        
+        _fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (_fd == INVALID_SOCKFD) return;
+        
+        int opt = 1;
+        setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+        
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+        
+        if (bind(_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+            CLOSE_SOCK(_fd);
+            _fd = INVALID_SOCKFD;
+            return;
+        }
+        if (listen(_fd, 5) < 0) {
+            CLOSE_SOCK(_fd);
+            _fd = INVALID_SOCKFD;
+            return;
+        }
+        
+        _serverThread = std::thread([this]() {
+            while (!_stop.load()) {
+                sockaddr_in clientAddr{};
+                socklen_t clientLen = sizeof(clientAddr);
+                SocketFd clientFd = accept(_fd, (sockaddr*)&clientAddr, &clientLen);
+                if (clientFd != INVALID_SOCKFD) {
+                    std::lock_guard<std::mutex> lk(_mutex);
+                    _clients.push_back(clientFd);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+        });
+    }
+    
+    ~TcpEventServer() {
+        _stop.store(true);
+        if (_fd != INVALID_SOCKFD) {
+            CLOSE_SOCK(_fd);
+        }
+        if (_serverThread.joinable()) {
+            _serverThread.join();
+        }
+        std::lock_guard<std::mutex> lk(_mutex);
+        for (SocketFd c : _clients) {
+            CLOSE_SOCK(c);
+        }
+    }
+    
+    void notify(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(_mutex);
+        std::vector<SocketFd> active;
+        for (SocketFd c : _clients) {
+            int sent = ::send(c, (const char*)&seq, sizeof(seq), 0);
+            if (sent == sizeof(seq)) {
+                active.push_back(c);
+            } else {
+                CLOSE_SOCK(c);
+            }
+        }
+        _clients = std::move(active);
+    }
+    
+private:
+    SocketFd _fd = INVALID_SOCKFD;
+    std::thread _serverThread;
+    std::atomic<bool> _stop{false};
+    std::vector<SocketFd> _clients;
+    std::mutex _mutex;
+};
 
 // ============================================================================
 // Helpers
@@ -99,10 +195,13 @@ bool FrameShmProducer::open(const std::string& shmName) {
     hdr->writerLock.store(0, std::memory_order_release);
     hdr->producerPid = portableGetPid();
 
+    _tcpServer = std::make_unique<TcpEventServer>(shmName);
+
     return true;
 }
 
 void FrameShmProducer::close() {
+    _tcpServer.reset();
     if (_mapped) {
         UnmapViewOfFile(_mapped);
         _mapped = nullptr;
@@ -156,10 +255,13 @@ bool FrameShmProducer::open(const std::string& shmName) {
     hdr->writerLock.store(0, std::memory_order_release);
     hdr->producerPid = portableGetPid();
 
+    _tcpServer = std::make_unique<TcpEventServer>(shmName);
+
     return true;
 }
 
 void FrameShmProducer::close() {
+    _tcpServer.reset();
     if (_mapped) {
         munmap(_mapped, shmTotalSize());
         _mapped = nullptr;
@@ -217,7 +319,11 @@ void FrameShmProducer::writeFrame(const uint8_t* data, int rows, int cols, int t
 
     // Release writer lock and increment sequence
     hdr->writerLock.store(0, std::memory_order_release);
-    hdr->frameSeq.fetch_add(1, std::memory_order_release);
+    uint64_t seq = hdr->frameSeq.fetch_add(1, std::memory_order_release) + 1;
+
+    if (_tcpServer) {
+        _tcpServer->notify(seq);
+    }
 }
 
 // ============================================================================

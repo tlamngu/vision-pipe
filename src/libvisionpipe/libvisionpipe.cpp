@@ -143,6 +143,7 @@ Session& Session::operator=(Session&& other) noexcept {
 }
 
 void Session::onFrame(const std::string& sinkName, FrameCallback callback) {
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
     auto& sink = _sinks[sinkName];
     sink.callbacks.push_back(std::move(callback));
 
@@ -152,6 +153,7 @@ void Session::onFrame(const std::string& sinkName, FrameCallback callback) {
 }
 
 void Session::onFrameRt(const std::string& sinkName, FrameRtCallback callback) {
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
     auto& sink = _sinks[sinkName];
     sink.rtCallbacks.push_back(std::move(callback));
 
@@ -161,8 +163,19 @@ void Session::onFrameRt(const std::string& sinkName, FrameRtCallback callback) {
 }
 
 void Session::onFrameUpdate(const std::string& sinkName, FrameUpdateCallback callback) {
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
     auto& sink = _sinks[sinkName];
     sink.updateCallbacks.push_back(std::move(callback));
+
+    if (!sink.connected && _state.load() == SessionState::RUNNING) {
+        connectSink(sinkName);
+    }
+}
+
+void Session::onBulkFrame(const std::string& sinkName, BulkFrameCallback callback) {
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
+    auto& sink = _sinks[sinkName];
+    sink.bulkCallbacks.push_back(std::move(callback));
 
     if (!sink.connected && _state.load() == SessionState::RUNNING) {
         connectSink(sinkName);
@@ -175,6 +188,7 @@ bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame) {
 }
 
 bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame, uint64_t& timestampNs) {
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
     auto it = _sinks.find(sinkName);
     if (it == _sinks.end()) {
         _sinks[sinkName]; // create entry
@@ -240,32 +254,24 @@ bool Session::grabFrame(const std::string& sinkName, cv::Mat& frame, uint64_t& t
 }
 
 void Session::spin(int pollIntervalMs) {
+    std::cout << "[visionpipe] spin() is deprecated and not implemented. VisionPipe now spawns a background thread to automatically trigger callbacks when new frames are published." << std::endl;
     while (!_stopRequested.load(std::memory_order_acquire)) {
         checkProcess();
-
         if (_state.load() != SessionState::RUNNING &&
             _state.load() != SessionState::STARTING) {
             break;
         }
-
-        int dispatched = spinOnce();
-        if (dispatched == 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(pollIntervalMs));
-        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
 int Session::spinOnce() {
-    int total = 0;
-    for (auto& [name, sink] : _sinks) {
-        if (!sink.connected) {
-            connectSink(name);
-        }
-        if (sink.connected) {
-            total += dispatchSink(name, sink);
-        }
+    static bool printed = false;
+    if (!printed) {
+        std::cout << "[visionpipe] spinOnce() is deprecated and not implemented. VisionPipe now spawns a background thread to automatically trigger callbacks when new frames are published." << std::endl;
+        printed = true;
     }
-    return total;
+    return 0;
 }
 
 void Session::cleanupProcess() {
@@ -290,6 +296,15 @@ void Session::cleanupProcess() {
 void Session::stop(int timeoutMs) {
     _stopRequested.store(true, std::memory_order_release);
 
+    for (auto& [name, sink] : _sinks) {
+        sink.stopEventThread = true;
+    }
+    for (auto& [name, sink] : _sinks) {
+        if (sink.eventThread.joinable()) {
+            sink.eventThread.join();
+        }
+    }
+
     if (_hProcess == NULL) return;
 
     // On Windows, send Ctrl+Break event to the process group
@@ -297,13 +312,14 @@ void Session::stop(int timeoutMs) {
     GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, GetProcessId(_hProcess));
 
     if (waitForExit(timeoutMs)) {
-        return;
+        goto cleanup;
     }
 
     // Force kill
     TerminateProcess(_hProcess, 1);
     waitForExit(1000);
 
+cleanup:
     // Clean up sinks
     for (auto& [name, sink] : _sinks) {
 #ifdef VISIONPIPE_IPC_USE_ICEORYX2
@@ -321,6 +337,15 @@ void Session::stop(int timeoutMs) {
 
 void Session::stop(int timeoutMs) {
     _stopRequested.store(true, std::memory_order_release);
+
+    for (auto& [name, sink] : _sinks) {
+        sink.stopEventThread = true;
+    }
+    for (auto& [name, sink] : _sinks) {
+        if (sink.eventThread.joinable()) {
+            sink.eventThread.join();
+        }
+    }
 
     if (_pid <= 0) return;
 
@@ -440,16 +465,44 @@ void Session::connectSink(const std::string& sinkName) {
     if (sink.connected) return;
 
 #ifdef VISIONPIPE_IPC_USE_ICEORYX2
-    // Build the channel name that matches the frame_sink publisher.
-    // Iceoryx2 service: "/vp_<sessionId>_<sinkName>"
     sink.ioxChannelName = buildIox2ChannelName(_sessionId, sinkName);
-    // Pre-register the subscriber with a placeholder geometry; the actual
-    // cv::Mat dimensions are resolved on the first received sample.
     if (visionpipe::iox2_transport::iox2FrameCreate(
             sink.ioxChannelName, 0, 0, CV_8UC3)) {
         sink.connected = true;
         std::cout << "[libvisionpipe] Iceoryx2 subscriber ready for '" << sinkName
                   << "' (channel: " << sink.ioxChannelName << ")\n";
+        
+        sink.stopEventThread = false;
+        sink.eventThread = std::thread([this, sinkName]() {
+            uint64_t seq = 0;
+            while (!_sinks[sinkName].stopEventThread.load() && _state.load() == SessionState::RUNNING) {
+                if (visionpipe::iox2_transport::iox2FrameWaitForEvent(_sinks[sinkName].ioxChannelName, seq)) {
+                    cv::Mat frame;
+                    uint64_t timestampNs = 0;
+                    if (grabFrame(sinkName, frame, timestampNs)) {
+                        if (!frame.empty() && frame.rows == 1 && frame.type() == CV_8UC1 && frame.total() >= sizeof(BulkHeader)) {
+                            uint32_t magic = 0;
+                            std::memcpy(&magic, frame.data, sizeof(magic));
+                            if (magic == 0x42554C4B) {
+                                unpackBulkFrame(frame, sinkName);
+                                continue;
+                            }
+                        }
+                        
+                        std::lock_guard<std::recursive_mutex> lk2(_sinksMutex);
+                        for (auto& cb : _sinks[sinkName].callbacks) {
+                            cb(frame, seq);
+                        }
+                        for (auto& cb : _sinks[sinkName].rtCallbacks) {
+                            cb(frame, seq, timestampNs);
+                        }
+                        for (auto& cb : _sinks[sinkName].updateCallbacks) {
+                            cb(seq);
+                        }
+                    }
+                }
+            }
+        });
     } else {
         std::cerr << "[libvisionpipe] Failed to open iceoryx2 subscriber for '" << sinkName
                   << "' (channel: " << sink.ioxChannelName << ")\n";
@@ -462,8 +515,155 @@ void Session::connectSink(const std::string& sinkName) {
     std::string shmName = buildShmName(_sessionId, sinkName);
     if (sink.consumer->open(shmName, _config.sinkTimeoutMs)) {
         sink.connected = true;
+        
+        sink.stopEventThread = false;
+        sink.eventThread = std::thread([this, sinkName]() {
+#if defined(_WIN32)
+            WSADATA wsa;
+            WSAStartup(MAKEWORD(2,2), &wsa);
+#endif
+            int port = 10000 + (std::hash<std::string>{}(sinkName) % 20000);
+            SocketFd clientFd = INVALID_SOCKFD;
+            
+            while (!_sinks[sinkName].stopEventThread.load() && _state.load() == SessionState::RUNNING) {
+                clientFd = socket(AF_INET, SOCK_STREAM, 0);
+                if (clientFd == INVALID_SOCKFD) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
+                
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(port);
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+                
+                if (connect(clientFd, (sockaddr*)&addr, sizeof(addr)) == 0) {
+                    break;
+                }
+                
+                CLOSE_SOCK(clientFd);
+                clientFd = INVALID_SOCKFD;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            
+            uint64_t seq = 0;
+            while (!_sinks[sinkName].stopEventThread.load()) {
+                if (clientFd == INVALID_SOCKFD) {
+                    while (!_sinks[sinkName].stopEventThread.load() && _state.load() == SessionState::RUNNING) {
+                        clientFd = socket(AF_INET, SOCK_STREAM, 0);
+                        if (clientFd == INVALID_SOCKFD) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                            continue;
+                        }
+                        sockaddr_in addr{};
+                        addr.sin_family = AF_INET;
+                        addr.sin_port = htons(port);
+                        addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+                        if (connect(clientFd, (sockaddr*)&addr, sizeof(addr)) == 0) {
+                            break;
+                        }
+                        CLOSE_SOCK(clientFd);
+                        clientFd = INVALID_SOCKFD;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                }
+                
+                if (clientFd == INVALID_SOCKFD) break;
+                
+                int n = recv(clientFd, (char*)&seq, sizeof(seq), 0);
+                if (n == sizeof(seq)) {
+                    cv::Mat frame;
+                    uint64_t timestampNs = 0;
+                    if (grabFrame(sinkName, frame, timestampNs)) {
+                        if (!frame.empty() && frame.rows == 1 && frame.type() == CV_8UC1 && frame.total() >= sizeof(BulkHeader)) {
+                            uint32_t magic = 0;
+                            std::memcpy(&magic, frame.data, sizeof(magic));
+                            if (magic == 0x42554C4B) {
+                                unpackBulkFrame(frame, sinkName);
+                                continue;
+                            }
+                        }
+                        
+                        std::lock_guard<std::recursive_mutex> lk2(_sinksMutex);
+                        for (auto& cb : _sinks[sinkName].callbacks) {
+                            cb(frame, seq);
+                        }
+                        for (auto& cb : _sinks[sinkName].rtCallbacks) {
+                            cb(frame, seq, timestampNs);
+                        }
+                        for (auto& cb : _sinks[sinkName].updateCallbacks) {
+                            cb(seq);
+                        }
+                    }
+                } else if (n <= 0) {
+                    CLOSE_SOCK(clientFd);
+                    clientFd = INVALID_SOCKFD;
+                }
+            }
+            if (clientFd != INVALID_SOCKFD) {
+                CLOSE_SOCK(clientFd);
+            }
+        });
     }
 #endif
+}
+
+void Session::unpackBulkFrame(const cv::Mat& packedMat, const std::string& bulkSinkName) {
+    if (packedMat.empty() || packedMat.total() < sizeof(BulkHeader)) return;
+    
+    const uint8_t* ptr = packedMat.data;
+    BulkHeader header;
+    std::memcpy(&header, ptr, sizeof(BulkHeader));
+    if (header.magic != 0x42554C4B) return;
+    
+    ptr += sizeof(BulkHeader);
+    const uint8_t* end = packedMat.data + packedMat.total();
+    
+    std::map<std::string, cv::Mat> unpackedFrames;
+    
+    for (uint32_t i = 0; i < header.numFrames; ++i) {
+        if (ptr + sizeof(BulkFrameMeta) > end) break;
+        
+        BulkFrameMeta meta;
+        std::memcpy(&meta, ptr, sizeof(BulkFrameMeta));
+        ptr += sizeof(BulkFrameMeta);
+        
+        if (ptr + meta.nameLength > end) break;
+        std::string name(reinterpret_cast<const char*>(ptr), meta.nameLength);
+        ptr += meta.nameLength;
+        
+        if (ptr + meta.dataSize > end) break;
+        
+        cv::Mat wrapped(meta.height, meta.width, meta.type, const_cast<uint8_t*>(ptr));
+        cv::Mat frame = wrapped.clone();
+        ptr += meta.dataSize;
+        
+        unpackedFrames[name] = frame;
+        
+        std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
+        auto& sink = _sinks[name];
+        sink.connected = true;
+        sink.lastDispatchedSeq = header.seqNum;
+        sink.lastTimestampNs = header.timestampNs;
+        
+        for (auto& cb : sink.callbacks) {
+            cb(frame, header.seqNum);
+        }
+        for (auto& cb : sink.rtCallbacks) {
+            cb(frame, header.seqNum, header.timestampNs);
+        }
+        for (auto& cb : sink.updateCallbacks) {
+            cb(header.seqNum);
+        }
+    }
+    
+    std::lock_guard<std::recursive_mutex> lk(_sinksMutex);
+    auto& bulkSink = _sinks[bulkSinkName];
+    bulkSink.lastDispatchedSeq = header.seqNum;
+    bulkSink.lastTimestampNs = header.timestampNs;
+    for (auto& cb : bulkSink.bulkCallbacks) {
+        cb(unpackedFrames, header.seqNum, header.timestampNs);
+    }
 }
 
 int Session::dispatchSink(const std::string& /*sinkName*/, SinkConnection& sink) {

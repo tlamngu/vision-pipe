@@ -2,8 +2,37 @@
 #include "interpreter/cache_manager.h"
 #include <iostream>
 #include <chrono>
+#include <mutex>
+#include <unordered_map>
+#include <opencv2/video/tracking.hpp>
+#include <opencv2/tracking.hpp>
+#include <opencv2/video/background_segm.hpp>
 
 namespace visionpipe {
+
+static std::unordered_map<std::string, cv::Ptr<cv::Tracker>> g_trackers;
+static std::mutex g_trackers_mutex;
+
+struct MultiTrackerState {
+    std::string type;
+    std::vector<cv::Ptr<cv::Tracker>> trackers;
+    std::vector<cv::Rect> bboxes;
+};
+static std::unordered_map<std::string, MultiTrackerState> g_multi_trackers;
+static std::mutex g_multi_trackers_mutex;
+
+static std::unordered_map<std::string, cv::Ptr<cv::BackgroundSubtractor>> g_bg_subtractors;
+static std::mutex g_bg_subtractors_mutex;
+
+static std::unordered_map<std::string, cv::Ptr<cv::MergeMertens>> g_merge_mertens;
+static std::mutex g_merge_mertens_mutex;
+
+static cv::Ptr<cv::Tracker> createTracker(const std::string& type) {
+    if (type == "kcf" || type == "KCF") return cv::TrackerKCF::create();
+    if (type == "csrt" || type == "CSRT") return cv::TrackerCSRT::create();
+    if (type == "mil" || type == "MIL") return cv::TrackerMIL::create();
+    return cv::TrackerKCF::create(); // default fallback
+}
 
 void registerAdvancedItems(ItemRegistry& registry) {
     // Optical Flow
@@ -268,13 +297,23 @@ BackgroundSubtractorMOG2Item::BackgroundSubtractorMOG2Item() {
 }
 
 ExecutionResult BackgroundSubtractorMOG2Item::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Note: Background subtractor state would need to be stored separately
-    // This is a simplified version that just creates the mask
     int history = args.size() > 0 ? static_cast<int>(args[0].asNumber()) : 500;
     double varThreshold = args.size() > 1 ? args[1].asNumber() : 16.0;
     bool detectShadows = args.size() > 2 ? args[2].asBool() : true;
+    std::string cacheId = args.size() > 3 ? args[3].asString() : "bg_sub";
     
-    cv::Ptr<cv::BackgroundSubtractorMOG2> bgSub = cv::createBackgroundSubtractorMOG2(history, varThreshold, detectShadows);
+    cv::Ptr<cv::BackgroundSubtractorMOG2> bgSub;
+    {
+        std::lock_guard<std::mutex> lock(g_bg_subtractors_mutex);
+        auto it = g_bg_subtractors.find(cacheId);
+        if (it != g_bg_subtractors.end()) {
+            bgSub = it->second.dynamicCast<cv::BackgroundSubtractorMOG2>();
+        }
+        if (!bgSub) {
+            bgSub = cv::createBackgroundSubtractorMOG2(history, varThreshold, detectShadows);
+            g_bg_subtractors[cacheId] = bgSub;
+        }
+    }
     
     cv::Mat mask;
     bgSub->apply(ctx.currentMat, mask);
@@ -293,9 +332,10 @@ BackgroundSubtractorKNNItem::BackgroundSubtractorKNNItem() {
     _params = {
         ParamDef::optional("history", BaseType::INT, "History length", 500),
         ParamDef::optional("dist2_threshold", BaseType::FLOAT, "Distance threshold", 400.0),
-        ParamDef::optional("detect_shadows", BaseType::BOOL, "Detect shadows", true)
+        ParamDef::optional("detect_shadows", BaseType::BOOL, "Detect shadows", true),
+        ParamDef::optional("cache_id", BaseType::STRING, "Subtractor cache ID", "bg_sub")
     };
-    _example = "background_subtractor_knn(500, 400.0, true)";
+    _example = "background_subtractor_knn(500, 400.0, true, \"bg_sub\")";
     _returnType = "mat";
     _tags = {"background", "subtraction", "knn"};
 }
@@ -304,8 +344,20 @@ ExecutionResult BackgroundSubtractorKNNItem::execute(const std::vector<RuntimeVa
     int history = args.size() > 0 ? static_cast<int>(args[0].asNumber()) : 500;
     double dist2Threshold = args.size() > 1 ? args[1].asNumber() : 400.0;
     bool detectShadows = args.size() > 2 ? args[2].asBool() : true;
+    std::string cacheId = args.size() > 3 ? args[3].asString() : "bg_sub";
     
-    cv::Ptr<cv::BackgroundSubtractorKNN> bgSub = cv::createBackgroundSubtractorKNN(history, dist2Threshold, detectShadows);
+    cv::Ptr<cv::BackgroundSubtractorKNN> bgSub;
+    {
+        std::lock_guard<std::mutex> lock(g_bg_subtractors_mutex);
+        auto it = g_bg_subtractors.find(cacheId);
+        if (it != g_bg_subtractors.end()) {
+            bgSub = it->second.dynamicCast<cv::BackgroundSubtractorKNN>();
+        }
+        if (!bgSub) {
+            bgSub = cv::createBackgroundSubtractorKNN(history, dist2Threshold, detectShadows);
+            g_bg_subtractors[cacheId] = bgSub;
+        }
+    }
     
     cv::Mat mask;
     bgSub->apply(ctx.currentMat, mask);
@@ -331,8 +383,25 @@ ApplyBackgroundSubtractorItem::ApplyBackgroundSubtractorItem() {
 }
 
 ExecutionResult ApplyBackgroundSubtractorItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Simplified - would need proper state management
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string cacheId = args[0].asString();
+    double learningRate = args.size() > 1 ? args[1].asNumber() : -1.0;
+
+    cv::Ptr<cv::BackgroundSubtractor> bgSub;
+    {
+        std::lock_guard<std::mutex> lock(g_bg_subtractors_mutex);
+        auto it = g_bg_subtractors.find(cacheId);
+        if (it != g_bg_subtractors.end()) {
+            bgSub = it->second;
+        }
+    }
+
+    if (!bgSub) {
+        return ExecutionResult::fail("Background subtractor not found: " + cacheId);
+    }
+
+    cv::Mat mask;
+    bgSub->apply(ctx.currentMat, mask, learningRate);
+    return ExecutionResult::ok(mask);
 }
 
 // ============================================================================
@@ -352,7 +421,13 @@ TrackerKCFItem::TrackerKCFItem() {
 }
 
 ExecutionResult TrackerKCFItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    // Would need proper tracker state management
+    std::string cacheId = args.size() > 0 ? args[0].asString() : "tracker";
+    cv::Ptr<cv::Tracker> tracker = cv::TrackerKCF::create();
+    {
+        std::lock_guard<std::mutex> lock(g_trackers_mutex);
+        g_trackers[cacheId] = tracker;
+    }
+    ctx.cacheManager->set(cacheId, cv::Mat(1, 1, CV_8U, cv::Scalar(1)));
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -373,6 +448,13 @@ TrackerCSRTItem::TrackerCSRTItem() {
 }
 
 ExecutionResult TrackerCSRTItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string cacheId = args.size() > 0 ? args[0].asString() : "tracker";
+    cv::Ptr<cv::Tracker> tracker = cv::TrackerCSRT::create();
+    {
+        std::lock_guard<std::mutex> lock(g_trackers_mutex);
+        g_trackers[cacheId] = tracker;
+    }
+    ctx.cacheManager->set(cacheId, cv::Mat(1, 1, CV_8U, cv::Scalar(1)));
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -393,6 +475,13 @@ TrackerMILItem::TrackerMILItem() {
 }
 
 ExecutionResult TrackerMILItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string cacheId = args.size() > 0 ? args[0].asString() : "tracker";
+    cv::Ptr<cv::Tracker> tracker = cv::TrackerMIL::create();
+    {
+        std::lock_guard<std::mutex> lock(g_trackers_mutex);
+        g_trackers[cacheId] = tracker;
+    }
+    ctx.cacheManager->set(cacheId, cv::Mat(1, 1, CV_8U, cv::Scalar(1)));
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -417,6 +506,45 @@ InitTrackerItem::InitTrackerItem() {
 }
 
 ExecutionResult InitTrackerItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string cacheId = args[0].asString();
+    int x = static_cast<int>(args[1].asNumber());
+    int y = static_cast<int>(args[2].asNumber());
+    int w = static_cast<int>(args[3].asNumber());
+    int h = static_cast<int>(args[4].asNumber());
+    cv::Rect roi(x, y, w, h);
+    
+    // Check multi-tracker first
+    bool isMulti = false;
+    {
+        std::lock_guard<std::mutex> lock(g_multi_trackers_mutex);
+        auto it = g_multi_trackers.find(cacheId);
+        if (it != g_multi_trackers.end()) {
+            isMulti = true;
+            cv::Ptr<cv::Tracker> tracker = createTracker(it->second.type);
+            tracker->init(ctx.currentMat, roi);
+            it->second.trackers.push_back(tracker);
+            it->second.bboxes.push_back(roi);
+        }
+    }
+    
+    if (isMulti) {
+        return ExecutionResult::ok(ctx.currentMat);
+    }
+    
+    cv::Ptr<cv::Tracker> tracker;
+    {
+        std::lock_guard<std::mutex> lock(g_trackers_mutex);
+        auto it = g_trackers.find(cacheId);
+        if (it != g_trackers.end()) {
+            tracker = it->second;
+        }
+    }
+    
+    if (!tracker) {
+        return ExecutionResult::fail("Tracker not found: " + cacheId);
+    }
+    
+    tracker->init(ctx.currentMat, roi);
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -438,7 +566,95 @@ UpdateTrackerItem::UpdateTrackerItem() {
 }
 
 ExecutionResult UpdateTrackerItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string cacheId = args[0].asString();
+    bool drawBbox = args.size() > 1 ? args[1].asBool() : true;
+    
+    // Check multi-tracker first
+    bool isMulti = false;
+    {
+        std::lock_guard<std::mutex> lock(g_multi_trackers_mutex);
+        auto it = g_multi_trackers.find(cacheId);
+        if (it != g_multi_trackers.end()) {
+            isMulti = true;
+        }
+    }
+    
+    if (isMulti) {
+        cv::Mat result = ctx.currentMat.clone();
+        std::vector<cv::Rect> newBboxes;
+        std::vector<int> okFlags;
+        
+        {
+            std::lock_guard<std::mutex> lock(g_multi_trackers_mutex);
+            auto& state = g_multi_trackers[cacheId];
+            for (size_t i = 0; i < state.trackers.size(); ++i) {
+                cv::Rect roi;
+                bool ok = state.trackers[i]->update(ctx.currentMat, roi);
+                if (ok) {
+                    state.bboxes[i] = roi;
+                    newBboxes.push_back(roi);
+                    okFlags.push_back(1);
+                    if (drawBbox) {
+                        cv::rectangle(result, roi, cv::Scalar(0, 255, 0), 2, 1);
+                    }
+                } else {
+                    okFlags.push_back(0);
+                    newBboxes.push_back(state.bboxes[i]);
+                }
+            }
+        }
+        
+        cv::Mat bboxesMat = cv::Mat::zeros(static_cast<int>(newBboxes.size()), 4, CV_32S);
+        for (size_t i = 0; i < newBboxes.size(); ++i) {
+            bboxesMat.at<int>(static_cast<int>(i), 0) = newBboxes[i].x;
+            bboxesMat.at<int>(static_cast<int>(i), 1) = newBboxes[i].y;
+            bboxesMat.at<int>(static_cast<int>(i), 2) = newBboxes[i].width;
+            bboxesMat.at<int>(static_cast<int>(i), 3) = newBboxes[i].height;
+        }
+        
+        cv::Mat okMat = cv::Mat::zeros(static_cast<int>(okFlags.size()), 1, CV_8U);
+        for (size_t i = 0; i < okFlags.size(); ++i) {
+            okMat.at<uchar>(static_cast<int>(i), 0) = static_cast<uchar>(okFlags[i]);
+        }
+        
+        ctx.cacheManager->set(cacheId + "_bboxes", bboxesMat);
+        ctx.cacheManager->set(cacheId + "_ok", okMat);
+        
+        return ExecutionResult::ok(result);
+    }
+    
+    cv::Ptr<cv::Tracker> tracker;
+    {
+        std::lock_guard<std::mutex> lock(g_trackers_mutex);
+        auto it = g_trackers.find(cacheId);
+        if (it != g_trackers.end()) {
+            tracker = it->second;
+        }
+    }
+    
+    if (!tracker) {
+        return ExecutionResult::fail("Tracker not found: " + cacheId);
+    }
+    
+    cv::Rect roi;
+    bool ok = tracker->update(ctx.currentMat, roi);
+    
+    cv::Mat bboxMat = cv::Mat::zeros(1, 4, CV_32S);
+    if (ok) {
+        bboxMat.at<int>(0, 0) = roi.x;
+        bboxMat.at<int>(0, 1) = roi.y;
+        bboxMat.at<int>(0, 2) = roi.width;
+        bboxMat.at<int>(0, 3) = roi.height;
+    }
+    ctx.cacheManager->set(cacheId + "_bbox", bboxMat);
+    ctx.cacheManager->set(cacheId + "_ok", cv::Mat(1, 1, CV_8U, cv::Scalar(ok ? 1 : 0)));
+    
+    cv::Mat result = ctx.currentMat.clone();
+    if (ok && drawBbox) {
+        cv::rectangle(result, roi, cv::Scalar(0, 255, 0), 2, 1);
+    }
+    
+    return ExecutionResult::ok(result);
 }
 
 // ============================================================================
@@ -459,6 +675,17 @@ MultiTrackerItem::MultiTrackerItem() {
 }
 
 ExecutionResult MultiTrackerItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    std::string trackerType = args.size() > 0 ? args[0].asString() : "kcf";
+    std::string cacheId = args.size() > 1 ? args[1].asString() : "multi_tracker";
+    
+    MultiTrackerState state;
+    state.type = trackerType;
+    {
+        std::lock_guard<std::mutex> lock(g_multi_trackers_mutex);
+        g_multi_trackers[cacheId] = state;
+    }
+    
+    ctx.cacheManager->set(cacheId, cv::Mat(1, 1, CV_8U, cv::Scalar(1)));
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -524,14 +751,32 @@ CreateMergeMertensItem::CreateMergeMertensItem() {
     _params = {
         ParamDef::optional("contrast_weight", BaseType::FLOAT, "Contrast weight", 1.0),
         ParamDef::optional("saturation_weight", BaseType::FLOAT, "Saturation weight", 1.0),
-        ParamDef::optional("exposure_weight", BaseType::FLOAT, "Exposure weight", 0.0)
+        ParamDef::optional("exposure_weight", BaseType::FLOAT, "Exposure weight", 0.0),
+        ParamDef::optional("cache_id", BaseType::STRING, "Cache ID", "mertens")
     };
-    _example = "create_merge_mertens(1.0, 1.0, 0.0)";
+    _example = "create_merge_mertens(1.0, 1.0, 0.0, \"mertens\")";
     _returnType = "mat";
     _tags = {"hdr", "mertens", "fusion"};
 }
 
 ExecutionResult CreateMergeMertensItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
+    double contrastWeight = args.size() > 0 ? args[0].asNumber() : 1.0;
+    double saturationWeight = args.size() > 1 ? args[1].asNumber() : 1.0;
+    double exposureWeight = args.size() > 2 ? args[2].asNumber() : 0.0;
+    std::string cacheId = args.size() > 3 ? args[3].asString() : "mertens";
+
+    cv::Ptr<cv::MergeMertens> merge = cv::createMergeMertens(
+        static_cast<float>(contrastWeight),
+        static_cast<float>(saturationWeight),
+        static_cast<float>(exposureWeight)
+    );
+
+    {
+        std::lock_guard<std::mutex> lock(g_merge_mertens_mutex);
+        g_merge_mertens[cacheId] = merge;
+    }
+
+    ctx.cacheManager->set(cacheId, cv::Mat(1, 1, CV_8U, cv::Scalar(1)));
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -544,19 +789,19 @@ MergeExposuresItem::MergeExposuresItem() {
     _description = "Merges multiple exposures using Mertens fusion";
     _category = "advanced";
     _params = {
-        ParamDef::required("images_cache", BaseType::STRING, "Comma-separated image cache IDs")
+        ParamDef::required("images_cache", BaseType::STRING, "Comma-separated image cache IDs"),
+        ParamDef::optional("merge_id", BaseType::STRING, "Cached MergeMertens ID", "mertens")
     };
-    _example = "merge_exposures(\"exp1,exp2,exp3\")";
+    _example = "merge_exposures(\"exp1,exp2,exp3\", \"mertens\")";
     _returnType = "mat";
     _tags = {"hdr", "merge", "exposure"};
 }
 
 ExecutionResult MergeExposuresItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
     std::string imagesCache = args[0].asString();
+    std::string mergeId = args.size() > 1 ? args[1].asString() : "mertens";
     
     std::vector<cv::Mat> images;
-    images.push_back(ctx.currentMat);
-    
     std::stringstream ss(imagesCache);
     std::string cacheId;
     while (std::getline(ss, cacheId, ',')) {
@@ -566,7 +811,23 @@ ExecutionResult MergeExposuresItem::execute(const std::vector<RuntimeValue>& arg
         }
     }
     
-    cv::Ptr<cv::MergeMertens> merge = cv::createMergeMertens();
+    if (images.empty()) {
+        images.push_back(ctx.currentMat);
+    }
+    
+    cv::Ptr<cv::MergeMertens> merge;
+    {
+        std::lock_guard<std::mutex> lock(g_merge_mertens_mutex);
+        auto it = g_merge_mertens.find(mergeId);
+        if (it != g_merge_mertens.end()) {
+            merge = it->second;
+        }
+    }
+    
+    if (!merge) {
+        merge = cv::createMergeMertens(1.0f, 1.0f, 0.0f);
+    }
+    
     cv::Mat fusion;
     merge->process(images, fusion);
     

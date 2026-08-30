@@ -262,12 +262,42 @@ ExecutionResult ApproxPolyDPItem::execute(const std::vector<RuntimeValue>& args,
     double epsilon = args.size() > 0 ? args[0].asNumber() : 0.02;
     bool closed = args.size() > 1 ? args[1].asBool() : true;
     std::string cacheId = args.size() > 2 ? args[2].asString() : "contours";
-    (void)epsilon;
-    (void)closed;
-    (void)cacheId;
-    
-    // This is a utility - typically used in processing contours
-    // For now, just pass through
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::fail("Contours not found in cache: " + cacheId);
+    }
+
+    std::vector<std::vector<cv::Point>> approxContours;
+    int offset = 0;
+    for (int i = 0; i < sizesMatOpt.rows; i++) {
+        int size = sizesMatOpt.at<int>(i);
+        std::vector<cv::Point> contour;
+        for (int j = 0; j < size; j++) {
+            contour.push_back(pointsMatOpt.at<cv::Point>(offset + j));
+        }
+        std::vector<cv::Point> approx;
+        double peri = cv::arcLength(contour, closed);
+        cv::approxPolyDP(contour, approx, epsilon * peri, closed);
+        approxContours.push_back(approx);
+        offset += size;
+    }
+
+    std::vector<cv::Point> allPoints;
+    std::vector<int> contourSizes;
+    for (const auto& c : approxContours) {
+        contourSizes.push_back(static_cast<int>(c.size()));
+        allPoints.insert(allPoints.end(), c.begin(), c.end());
+    }
+    cv::Mat pointsMat;
+    cv::Mat(allPoints).copyTo(pointsMat);
+    cv::Mat sizesMat;
+    cv::Mat(contourSizes).copyTo(sizesMat);
+    ctx.cacheManager->set(cacheId + "_points", pointsMat);
+    ctx.cacheManager->set(cacheId + "_sizes", sizesMat);
+    ctx.cacheManager->set(cacheId + "_count", cv::Mat(1, 1, CV_32S, cv::Scalar(static_cast<int>(approxContours.size()))));
+
     return ExecutionResult::ok(ctx.currentMat);
 }
 
@@ -289,7 +319,27 @@ ArcLengthItem::ArcLengthItem() {
 }
 
 ExecutionResult ArcLengthItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    bool closed = args.size() > 0 ? args[0].asBool() : true;
+    std::string cacheId = args.size() > 1 ? args[1].asString() : "contours";
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::ok(RuntimeValue(0.0));
+    }
+
+    double total = 0.0;
+    int offset = 0;
+    for (int i = 0; i < sizesMatOpt.rows; i++) {
+        int size = sizesMatOpt.at<int>(i);
+        std::vector<cv::Point> contour;
+        for (int j = 0; j < size; j++) {
+            contour.push_back(pointsMatOpt.at<cv::Point>(offset + j));
+        }
+        total += cv::arcLength(contour, closed);
+        offset += size;
+    }
+    return ExecutionResult::ok(RuntimeValue(total));
 }
 
 // ============================================================================
@@ -310,7 +360,27 @@ ContourAreaItem::ContourAreaItem() {
 }
 
 ExecutionResult ContourAreaItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    bool oriented = args.size() > 0 ? args[0].asBool() : false;
+    std::string cacheId = args.size() > 1 ? args[1].asString() : "contours";
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::ok(RuntimeValue(0.0));
+    }
+
+    double total = 0.0;
+    int offset = 0;
+    for (int i = 0; i < sizesMatOpt.rows; i++) {
+        int size = sizesMatOpt.at<int>(i);
+        std::vector<cv::Point> contour;
+        for (int j = 0; j < size; j++) {
+            contour.push_back(pointsMatOpt.at<cv::Point>(offset + j));
+        }
+        total += cv::contourArea(contour, oriented);
+        offset += size;
+    }
+    return ExecutionResult::ok(RuntimeValue(total));
 }
 
 // ============================================================================
@@ -763,7 +833,52 @@ ConvexityDefectsItem::ConvexityDefectsItem() {
 }
 
 ExecutionResult ConvexityDefectsItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string cacheId = args.size() > 0 ? args[0].asString() : "contours";
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::fail("Contours not found: " + cacheId);
+    }
+
+    cv::Mat result = ctx.currentMat.clone();
+    if (result.channels() == 1) {
+        cv::cvtColor(result, result, cv::COLOR_GRAY2BGR);
+    }
+
+    int offset = 0;
+    for (int i = 0; i < sizesMatOpt.rows; i++) {
+        int size = sizesMatOpt.at<int>(i);
+        std::vector<cv::Point> contour;
+        for (int j = 0; j < size; j++) {
+            contour.push_back(pointsMatOpt.at<cv::Point>(offset + j));
+        }
+        if (contour.size() >= 3) {
+            std::vector<int> hullIndices;
+            cv::convexHull(contour, hullIndices, false);
+            std::vector<cv::Vec4i> defects;
+            cv::convexityDefects(contour, hullIndices, defects);
+
+            for (const auto& defect : defects) {
+                int startIdx = defect[0];
+                int endIdx = defect[1];
+                int farIdx = defect[2];
+                double depth = defect[3] / 256.0;
+                if (depth > 1.0) {
+                    cv::Point ptStart = contour[startIdx];
+                    cv::Point ptEnd = contour[endIdx];
+                    cv::Point ptFar = contour[farIdx];
+                    cv::line(result, ptStart, ptEnd, cv::Scalar(0, 255, 0), 2);
+                    cv::line(result, ptStart, ptFar, cv::Scalar(0, 0, 255), 1);
+                    cv::line(result, ptEnd, ptFar, cv::Scalar(0, 0, 255), 1);
+                    cv::circle(result, ptFar, 4, cv::Scalar(255, 0, 0), -1);
+                }
+            }
+        }
+        offset += size;
+    }
+
+    return ExecutionResult::ok(result);
 }
 
 // ============================================================================
@@ -862,7 +977,38 @@ MatchShapesItem::MatchShapesItem() {
 }
 
 ExecutionResult MatchShapesItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string templateCache = args[0].asString();
+    std::string methodStr = args.size() > 1 ? args[1].asString() : "i1";
+
+    int method = cv::CONTOURS_MATCH_I1;
+    if (methodStr == "i2") method = cv::CONTOURS_MATCH_I2;
+    else if (methodStr == "i3") method = cv::CONTOURS_MATCH_I3;
+
+    cv::Mat pts1Mat = ctx.cacheManager->get(templateCache + "_points");
+    cv::Mat sz1Mat = ctx.cacheManager->get(templateCache + "_sizes");
+    cv::Mat pts2Mat = ctx.cacheManager->get("contours_points");
+    cv::Mat sz2Mat = ctx.cacheManager->get("contours_sizes");
+
+    if (pts1Mat.empty() || sz1Mat.empty() || pts2Mat.empty() || sz2Mat.empty()) {
+        return ExecutionResult::ok(RuntimeValue(999.0));
+    }
+
+    int size1 = sz1Mat.at<int>(0);
+    std::vector<cv::Point> contour1;
+    contour1.reserve(size1);
+    for (int j = 0; j < size1; j++) {
+        contour1.push_back(pts1Mat.at<cv::Point>(j));
+    }
+
+    int size2 = sz2Mat.at<int>(0);
+    std::vector<cv::Point> contour2;
+    contour2.reserve(size2);
+    for (int j = 0; j < size2; j++) {
+        contour2.push_back(pts2Mat.at<cv::Point>(j));
+    }
+
+    double score = cv::matchShapes(contour1, contour2, method, 0.0);
+    return ExecutionResult::ok(RuntimeValue(score));
 }
 
 // ============================================================================
@@ -885,7 +1031,26 @@ PointPolygonTestItem::PointPolygonTestItem() {
 }
 
 ExecutionResult PointPolygonTestItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    double x = args[0].asNumber();
+    double y = args[1].asNumber();
+    std::string cacheId = args.size() > 2 ? args[2].asString() : "contours";
+    bool measureDist = args.size() > 3 ? args[3].asBool() : false;
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::ok(RuntimeValue(-100.0));
+    }
+
+    int size = sizesMatOpt.at<int>(0);
+    std::vector<cv::Point2f> contour;
+    contour.reserve(size);
+    for (int j = 0; j < size; j++) {
+        contour.push_back(pointsMatOpt.at<cv::Point>(j));
+    }
+
+    double result = cv::pointPolygonTest(contour, cv::Point2f(x, y), measureDist);
+    return ExecutionResult::ok(RuntimeValue(result));
 }
 
 // ============================================================================
@@ -905,7 +1070,23 @@ IsContourConvexItem::IsContourConvexItem() {
 }
 
 ExecutionResult IsContourConvexItem::execute(const std::vector<RuntimeValue>& args, ExecutionContext& ctx) {
-    return ExecutionResult::ok(ctx.currentMat);
+    std::string cacheId = args.size() > 0 ? args[0].asString() : "contours";
+
+    cv::Mat pointsMatOpt = ctx.cacheManager->get(cacheId + "_points");
+    cv::Mat sizesMatOpt = ctx.cacheManager->get(cacheId + "_sizes");
+    if (pointsMatOpt.empty() || sizesMatOpt.empty()) {
+        return ExecutionResult::ok(RuntimeValue(false));
+    }
+
+    int size = sizesMatOpt.at<int>(0);
+    std::vector<cv::Point> contour;
+    contour.reserve(size);
+    for (int j = 0; j < size; j++) {
+        contour.push_back(pointsMatOpt.at<cv::Point>(j));
+    }
+
+    bool result = cv::isContourConvex(contour);
+    return ExecutionResult::ok(RuntimeValue(result));
 }
 
 // ============================================================================

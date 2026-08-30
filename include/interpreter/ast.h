@@ -108,6 +108,7 @@ enum class ASTNodeType {
     CONTINUE_STMT,
     IMPORT_STMT,
     GLOBAL_STMT,
+    PROMOTE_STMT,
     PARAM_DECL_STMT,     // params [ name:type = default, ... ]
     ON_PARAMS_STMT,      // on_params @name ... end
     
@@ -593,6 +594,18 @@ struct GlobalStmt : Statement {
     std::string toString(int ind = 0) const override;
 };
 
+/**
+ * @brief promote local variable or cache to global scope statement
+ */
+struct PromoteStmt : Statement {
+    std::string name;
+    bool isCache = false;
+    
+    PromoteStmt() : Statement(ASTNodeType::PROMOTE_STMT) {}
+    
+    std::string toString(int ind = 0) const override;
+};
+
 // ============================================================================
 // Runtime parameter declarations
 // ============================================================================
@@ -784,6 +797,7 @@ public:
     virtual void visit(ContinueStmt& node) = 0;
     virtual void visit(ImportStmt& node) = 0;
     virtual void visit(GlobalStmt& node) = 0;
+    virtual void visit(PromoteStmt& node) = 0;
     virtual void visit(ParamDeclStmt& node) = 0;
     virtual void visit(OnParamsStmt& node) = 0;
     virtual void visit(ParamRefExpr& node) = 0;

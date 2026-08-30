@@ -13,6 +13,7 @@ const std::unordered_map<std::string, TokenType> Lexer::_keywords = {
     {"end", TokenType::KW_END},
     {"let", TokenType::KW_LET},
     {"global", TokenType::KW_GLOBAL},
+    {"promote", TokenType::KW_PROMOTE},
     {"cache", TokenType::KW_CACHE},
     {"exec_seq", TokenType::KW_EXEC_SEQ},
     {"exec_multi", TokenType::KW_EXEC_MULTI},
@@ -101,6 +102,7 @@ std::string Token::typeToString(TokenType type) {
         case TokenType::KW_END: return "END";
         case TokenType::KW_LET: return "LET";
         case TokenType::KW_GLOBAL: return "GLOBAL";
+        case TokenType::KW_PROMOTE: return "PROMOTE";
         case TokenType::KW_CACHE: return "CACHE";
         case TokenType::KW_EXEC_SEQ: return "EXEC_SEQ";
         case TokenType::KW_EXEC_MULTI: return "EXEC_MULTI";

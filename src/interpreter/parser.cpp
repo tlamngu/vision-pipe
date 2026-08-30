@@ -8,13 +8,15 @@ namespace visionpipe {
 // ParseError
 // ============================================================================
 
-ParseError::ParseError(const std::string& message, const SourceLocation& loc)
-    : std::runtime_error(loc.toString() + ": " + message)
-    , _location(loc) {}
+ParseError::ParseError(const std::string& message, const SourceLocation& loc, const std::string& suggestion)
+    : std::runtime_error(loc.toString() + ": " + message + (suggestion.empty() ? "" : "\nSuggestion: " + suggestion))
+    , _location(loc)
+    , _suggestion(suggestion) {}
 
-ParseError::ParseError(const std::string& message, const Token& token)
-    : std::runtime_error(token.location.toString() + ": " + message + " (got '" + token.raw + "')")
-    , _location(token.location) {}
+ParseError::ParseError(const std::string& message, const Token& token, const std::string& suggestion)
+    : std::runtime_error(token.location.toString() + ": " + message + " (got '" + token.raw + "')" + (suggestion.empty() ? "" : "\nSuggestion: " + suggestion))
+    , _location(token.location)
+    , _suggestion(suggestion) {}
 
 // ============================================================================
 // Parser
@@ -96,12 +98,41 @@ Token Parser::consume(TokenType type, const std::string& message) {
     throw error(message);
 }
 
+static std::string generateSuggestion(const std::string& message, const Token& token) {
+    if (message.find("expected ';'") != std::string::npos || message.find("Expected ';'") != std::string::npos) {
+        return "Try adding a semicolon ';' at the end of the statement on line " + std::to_string(token.location.line) + ".";
+    }
+    if (message.find("expected ')'") != std::string::npos || message.find("Expected ')'") != std::string::npos) {
+        return "Check if you forgot to close a parenthesis ')' for the function call or expression on line " + std::to_string(token.location.line) + ".";
+    }
+    if (message.find("expected ']'") != std::string::npos || message.find("Expected ']'") != std::string::npos) {
+        return "Make sure the bracket '[' opened on line " + std::to_string(token.location.line) + " has a matching closing bracket ']'.";
+    }
+    if (message.find("expected 'end'") != std::string::npos || message.find("Expected 'end'") != std::string::npos) {
+        return "Ensure the block (like 'pipeline', 'if', 'loop') is correctly terminated with the 'end' keyword.";
+    }
+    if (message.find("pipeline") != std::string::npos && (message.find("name") != std::string::npos || message.find("identifier") != std::string::npos)) {
+        return "Check that your pipeline declaration has a valid name, e.g.: 'pipeline my_pipeline'";
+    }
+    if (token.type == TokenType::IDENTIFIER) {
+        if (token.raw == "pipelne" || token.raw == "pipelin") {
+            return "Did you mean the keyword 'pipeline'?";
+        }
+        if (token.raw == "promot" || token.raw == "promte") {
+            return "Did you mean the keyword 'promote'?";
+        }
+    }
+    return "";
+}
+
 ParseError Parser::error(const std::string& message) {
-    return ParseError(message, current());
+    std::string sugg = generateSuggestion(message, current());
+    return ParseError(message, current(), sugg);
 }
 
 ParseError Parser::error(const Token& token, const std::string& message) {
-    return ParseError(message, token);
+    std::string sugg = generateSuggestion(message, token);
+    return ParseError(message, token, sugg);
 }
 
 void Parser::synchronize() {
@@ -457,6 +488,7 @@ std::shared_ptr<Statement> Parser::statement() {
     if (check(TokenType::KW_USE)) return useStatement();
     if (check(TokenType::KW_CACHE)) return cacheStatement();
     if (check(TokenType::KW_GLOBAL)) return globalPromoteStatement();
+    if (check(TokenType::KW_PROMOTE)) return promoteStatement();
     if (check(TokenType::KW_IF)) return ifStatement();
     if (check(TokenType::KW_WHILE)) return whileStatement();
     if (check(TokenType::KW_RETURN)) return returnStatement();
@@ -486,6 +518,26 @@ std::shared_ptr<Statement> Parser::globalPromoteStatement() {
         Token cacheIdToken = consume(TokenType::STRING_LITERAL,
                                      "Expected cache id string or variable name after 'global'");
         stmt->cacheId = cacheIdToken.asString();
+    }
+
+    return stmt;
+}
+
+std::shared_ptr<Statement> Parser::promoteStatement() {
+    auto stmt = std::make_shared<PromoteStmt>();
+    stmt->location = current().location;
+
+    consume(TokenType::KW_PROMOTE, "Expected 'promote'");
+
+    if (check(TokenType::IDENTIFIER)) {
+        // promote varname  - promotes local variable to global variable scope.
+        stmt->name = advance().asString();
+        stmt->isCache = false;
+    } else {
+        // promote "cache_id"  - promotes local cache entry to global cache store.
+        stmt->name = consume(TokenType::STRING_LITERAL,
+                             "Expected cache id string or variable name after 'promote'").asString();
+        stmt->isCache = true;
     }
 
     return stmt;
@@ -1242,6 +1294,8 @@ bool Parser::isStatementStart() const {
         TokenType::KW_EXEC_FORK,
         TokenType::KW_USE,
         TokenType::KW_CACHE,
+        TokenType::KW_GLOBAL,
+        TokenType::KW_PROMOTE,
         TokenType::KW_IF,
         TokenType::KW_WHILE,
         TokenType::KW_RETURN,

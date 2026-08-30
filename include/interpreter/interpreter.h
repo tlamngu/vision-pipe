@@ -538,6 +538,7 @@ private:
     void execUse(UseStmt* stmt);
     void execCache(CacheStmt* stmt);
     void execGlobalPromote(GlobalStmt* stmt);
+    void execPromote(PromoteStmt* stmt);
     void execIf(IfStmt* stmt);
     void execWhile(WhileStmt* stmt);
     void execReturn(ReturnStmt* stmt);
